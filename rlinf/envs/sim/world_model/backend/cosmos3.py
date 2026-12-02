@@ -340,6 +340,7 @@ class Cosmos3Backend:
                 "Cosmos simulator weight versions must be nondecreasing integers"
             )
         self.weight_version = version
+        self.model._text_prefixes.clear()
 
     def offload(self) -> None:
         """Move the simulator off its execution device between environment phases."""
@@ -347,4 +348,10 @@ class Cosmos3Backend:
 
     def onload(self) -> None:
         """Restore the simulator to the environment worker's device."""
-        self.model.to(self.device)
+        target = self.device
+        if target.type != "cpu" and target.index is None:
+            from rlinf.scheduler import Worker
+
+            target = torch.device(target.type, Worker.torch_platform.current_device())
+        if self.model.device != target:
+            self.model.to(target)

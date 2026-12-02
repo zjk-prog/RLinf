@@ -17,12 +17,17 @@
 from __future__ import annotations
 
 import contextlib
+import copy
+import inspect
 import json
 import math
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
+from threading import RLock
 from typing import Any, Mapping
+from weakref import WeakKeyDictionary
 
 import numpy as np
 import torch
@@ -37,6 +42,7 @@ _MODULE_TRAIN_FLAGS = {
     "action_modality_embed": "train_action_modality_embedding",
     "time_embedder": "train_time_embedder",
 }
+_DISPATCH_LOCKS = WeakKeyDictionary()
 _LORA_PROJECTIONS = (
     "q_proj_moe_gen",
     "k_proj_moe_gen",
@@ -154,6 +160,45 @@ def _enable_policy_gradients(net: nn.Module, model_cfg: Mapping[str, Any]) -> No
         raise ValueError(
             "No trainable Cosmos parameters selected; enable a training group or set keys_to_select"
         )
+
+
+class _CachedPrefix:
+    """Native MemoryState protocol: skip UND blocks, retain the ordinary attention dispatch."""
+
+    def init(self, hidden_states, device):
+        pass
+
+    def read_for_layer(self, layer_idx):
+        return None
+
+    def is_gen_only(self):
+        return True
+
+    def requires_natten_metadata(self):
+        return False
+
+
+def _prefix_attention(prefix, index, dispatch, query, key, value, *args, **kwargs):
+    """Restore the padded UND stream for the original dense or varlen dispatcher."""
+    if index not in prefix:
+        normalized = kwargs.get("packed_key_states_normalized")
+        prefix[index] = (
+            (key if normalized is None else normalized)["causal_seq"].detach().clone(),
+            value["causal_seq"].detach().clone(),
+            key["_num_causal_tokens"],
+        )
+        return dispatch(query, key, value, *args, **kwargs)
+
+    keys, values, _ = prefix[index]
+    empty_query = query["causal_seq"]
+    query = dict(
+        query, causal_seq=empty_query.new_zeros((keys.shape[0], *empty_query.shape[1:]))
+    )
+    key = dict(key, causal_seq=keys)
+    value = dict(value, causal_seq=values)
+    kwargs["packed_key_states_normalized"] = None
+    output, stored = dispatch(query, key, value, *args, **kwargs)
+    return dict(output, causal_seq=output["causal_seq"][:0]), stored
 
 
 class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
@@ -288,6 +333,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             raise ValueError("Expected positive Cosmos image_size [height,width]")
         self.max_prompt_bytes = max_prompt_bytes
         self.for_simulation = for_simulation
+        self._text_prefixes = OrderedDict()
+        self._prefix_weights = None
         if for_simulation:
             self.requires_grad_(False)
         self.eval()
@@ -306,6 +353,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         return Worker.torch_platform.device(self.device)
 
     def _apply(self, fn, recurse=True):
+        self._text_prefixes.clear()
         result = super()._apply(fn, recurse=recurse)
         # Native inference allocates from these dictionaries after offload/onload.
         for module in self.omni.modules():
@@ -324,6 +372,12 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             decoder = getattr(tokenizer, "_decoder_override", None)
             if isinstance(decoder, nn.Module):
                 decoder.to(device=self.device)
+        elif (
+            not isinstance(tokenizer, nn.Module)
+            and isinstance(vae, nn.Module)
+            and getattr(tokenizer, "temporal_compression_factor", 1) > 1
+        ):
+            vae.to(device=self.device)
         return result
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
@@ -602,7 +656,13 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
 
     @torch.no_grad()
     def _prepare(
-        self, images: np.ndarray, prompts: list[str], seeds: list[int]
+        self,
+        images: np.ndarray,
+        prompts: list[str],
+        seeds: list[int],
+        *,
+        record: dict[str, torch.Tensor] | None = None,
+        vision_latent: torch.Tensor | None = None,
     ) -> tuple:
         if self.for_simulation:
             raise ValueError(
@@ -614,10 +674,57 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         ]
         # Concatenate the outer batch axis, preserving each sample's list of streams.
         batch = samples[0] if len(samples) == 1 else cat_list_of_dict_tensor(samples)
+        omni = self.omni
+        encode = getattr(omni, "_encode_vision_item", None)
+        tokenizer = getattr(omni, "tokenizer_vision_gen", None)
+        vae = (
+            tokenizer
+            if isinstance(tokenizer, nn.Module)
+            else getattr(tokenizer, "model", None)
+        )
+        if not isinstance(vae, nn.Module):
+            vae = getattr(vae, "model", None)
+        captured = []
+        encoded_rows = 0
+        if (
+            (vision_latent is not None or record is not None)
+            and callable(encode)
+            and getattr(tokenizer, "temporal_compression_factor", 1) > 1
+            and not getattr(tokenizer, "_keep_encoder_cache", False)
+            and isinstance(vae, nn.Module)
+            and not vae.training
+            and not any(parameter.requires_grad for parameter in vae.parameters())
+        ):
+            omni = copy.copy(omni)
+
+            def encode_item(state, *, num_views):
+                nonlocal encoded_rows
+                row = encoded_rows
+                encoded_rows += 1
+                if vision_latent is not None and row < len(seeds):
+                    return vision_latent[row].detach().to(self.device)
+                latent = encode(state, num_views=num_views)
+                if record is not None:
+                    captured.append(latent.detach().cpu())
+                return latent
+
+            omni._encode_vision_item = encode_item
         with self._device_context():
-            prepared = self.omni._prepare_inference_data(
+            prepared = omni._prepare_inference_data(
                 batch, seed=seeds, has_negative_prompt=False
             )
+        if (
+            vision_latent is not None
+            and omni is not self.omni
+            and encoded_rows != len(seeds)
+        ):
+            return self._prepare(images, prompts, seeds)
+        if (
+            captured
+            and len(captured) == len(seeds)
+            and all(latent.shape == captured[0].shape for latent in captured)
+        ):
+            record["vision_latent"] = torch.stack(captured)
         plans, clean, _, _, noise, _, masks, has_actions = prepared
         if len(plans) != len(seeds) or not has_actions or len(noise) != len(seeds):
             raise ValueError("Expected one Cosmos action-policy sample per observation")
@@ -651,11 +758,166 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         time = torch.linspace(1.0, 0.0, self.num_inference_steps + 1)
         return self.shift * time / (1 + (self.shift - 1) * time)
 
+    def _velocity_fn(self):
+        """Reuse frozen UND projections without changing the packed GEN attention kernel.
+
+        The SDK's request-local memory owns its CFG branches. For a multi-row
+        policy batch we cache the whole two-way pack instead, never transplanting
+        per-row memory across different attention segments.
+        """
+        omni = self.omni
+        predict = omni._get_velocity
+        eligible = getattr(omni, "_can_reuse_inference_text_kv", None)
+        can_pack = getattr(omni, "_can_reuse_inference_pack_templates", None)
+        language = getattr(omni.net, "language_model", None)
+        layers = getattr(getattr(language, "model", None), "layers", None)
+        if (
+            not callable(eligible)
+            or not callable(can_pack)
+            or not layers
+            or "memory" not in inspect.signature(predict).parameters
+        ):
+            return predict
+        try:
+            from cosmos_framework.model.generator.mot.attention import (
+                dispatch_attention,
+            )
+        except ImportError:
+            return predict
+        attentions = [getattr(layer, "self_attn", None) for layer in layers]
+        attentions = [
+            getattr(attn, "_fsdp_wrapped_module", attn) for attn in attentions
+        ]
+        if any(
+            getattr(attn, "dispatch_attention_fn", None) is not dispatch_attention
+            for attn in attentions
+        ):
+            return predict
+        if (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            from rlinf.hybrid_engines.fsdp import FSDP, FSDPModule
+
+            for layer, attention in zip(layers, attentions, strict=True):
+                if any(
+                    isinstance(module, (FSDP, FSDPModule))
+                    for module in layer.modules()
+                    if module not in (layer, layer.self_attn, attention)
+                ):
+                    return predict
+        parameters = [
+            param
+            for name, param in language.named_parameters()
+            if "moe_gen" not in name
+        ]
+        tensors = parameters + list(language.buffers())
+        if (
+            torch.is_grad_enabled() and any(param.requires_grad for param in parameters)
+        ) or any(tensor.is_inference() for tensor in tensors):
+            self._text_prefixes.clear()
+            return predict
+        signature = [
+            (id(tensor), tensor._version, tensor.dtype, tensor.device)
+            for tensor in tensors
+        ]
+        if signature != self._prefix_weights:
+            self._text_prefixes.clear()
+            self._prefix_weights = signature
+
+        def cached(**kwargs):
+            memory = kwargs.get("memory")
+            clean = kwargs["gen_data_clean"]
+            plans = kwargs["sequence_plans"]
+            if memory is not None and (
+                len(plans) != 1
+                or memory.is_gen_only()
+                or getattr(memory, "prefill", False)
+                or getattr(memory, "_prepare", None) is not None
+            ):
+                return predict(**kwargs)
+            reuse_pack = can_pack(plans, clean)
+            if len(plans) == 1:
+                supported = eligible(
+                    plans,
+                    clean,
+                    reuse_pack_templates=reuse_pack,
+                    has_velocity_postprocess=False,
+                )
+            else:
+                supported = (
+                    reuse_pack
+                    and clean.batch_size == len(plans)
+                    and getattr(omni.config, "joint_attn_implementation", None)
+                    == "two_way"
+                    and not getattr(omni.parallel_dims, "cp_enabled", False)
+                    and clean.num_vision_items_per_sample is None
+                )
+            if not supported:
+                return predict(**kwargs)
+            device_type = self.device.type
+            key = (
+                tuple(tuple(tokens) for tokens in kwargs["text_tokens"]),
+                kwargs.get("skip_text_tokens", False),
+                kwargs["has_noisy_actions"],
+                clean.is_image_batch,
+                tuple(latent.shape for latent in clean.x0_tokens_vision),
+                tuple(
+                    (
+                        tuple(plan.condition_frame_indexes_vision),
+                        tuple(plan.condition_frame_indexes_action),
+                        plan.action_start_frame_offset,
+                    )
+                    for plan in plans
+                ),
+                self.action_horizon,
+                self.fps,
+                self.action_fps,
+                torch.is_grad_enabled(),
+                torch.is_inference_mode_enabled(),
+                torch.get_float32_matmul_precision(),
+                torch.get_autocast_dtype(device_type)
+                if torch.is_autocast_enabled(device_type)
+                else None,
+            )
+            prefix = self._text_prefixes.get(key)
+            hit = prefix is not None
+            if not hit:
+                prefix = {}
+            with contextlib.ExitStack() as stack:
+                for index, attention in enumerate(attentions):
+                    dispatch = attention.dispatch_attention_fn
+                    stack.callback(
+                        setattr, attention, "dispatch_attention_fn", dispatch
+                    )
+                    attention.dispatch_attention_fn = partial(
+                        _prefix_attention, prefix, index, dispatch
+                    )
+                if hit:
+                    kwargs["memory"] = _CachedPrefix()
+                result = predict(**kwargs)
+            if hit:
+                self._text_prefixes.move_to_end(key)
+                if memory is not None:
+                    for index, (keys, values, length) in prefix.items():
+                        memory.write_for_layer(
+                            index,
+                            (None, None, keys[None, :length], values[None, :length]),
+                        )
+            elif len(prefix) == len(layers):
+                self._text_prefixes[key] = prefix
+                if len(self._text_prefixes) > 4:
+                    self._text_prefixes.popitem(last=False)
+            return result
+
+        return cached
+
     def _velocity(
         self,
         prepared: tuple,
         states: torch.Tensor,
         sigma: float | torch.Tensor,
+        velocity_fn=None,
     ) -> torch.Tensor:
         plans, clean, tokens, uncond_tokens, _, _, _, has_actions = prepared
         batch_size = len(plans)
@@ -671,9 +933,14 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             self.omni.config.rectified_flow_inference_config.num_train_timesteps
         )
 
+        velocity_fn = velocity_fn or self._velocity_fn()
+
         def predict(text: list[list[int]]) -> torch.Tensor:
-            with self._device_context():
-                result = self.omni._get_velocity(
+            with (
+                self._device_context(),
+                _DISPATCH_LOCKS.setdefault(self.omni.net, RLock()),
+            ):
+                result = velocity_fn(
                     net=self.omni.net,
                     noise_x=list(states.unbind()),
                     timestep=timestep,
@@ -700,9 +967,10 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         prepared = self._prepare(images, prompts, seeds)
         state = torch.stack(prepared[4])
         schedule = self._schedule().tolist()
+        velocity_fn = self._velocity_fn()
         for sigma, next_sigma in zip(schedule[:-1], schedule[1:], strict=True):
             state = state - (sigma - next_sigma) * self._velocity(
-                prepared, state, sigma
+                prepared, state, sigma, velocity_fn
             )
         if not torch.isfinite(state).all():
             raise FloatingPointError("Cosmos WAM generated nonfinite video or actions")
@@ -717,7 +985,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         selected_steps: list[int],
     ) -> dict[str, torch.Tensor]:
         """Run each WAM step for the batch and retain one transition per sample."""
-        prepared = self._prepare(images, prompts, seeds)
+        record = {}
+        prepared = self._prepare(images, prompts, seeds, record=record)
         state = torch.stack(prepared[4])
         # Each sample retains its exploration stream when the rollout batch size changes.
         generators = [
@@ -729,6 +998,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             (len(seeds), self.num_action_chunks, self.raw_action_dim)
         )
         logprobs = torch.empty_like(after)
+        velocity_fn = self._velocity_fn()
         for step, (sigma, next_sigma) in enumerate(
             zip(schedule[:-1], schedule[1:], strict=True)
         ):
@@ -739,8 +1009,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 before[rows] = state[rows]
             dt = sigma - next_sigma
             # The SDK zeros velocities for the observed frame and action padding.
-            velocity = self._velocity(prepared, state, sigma)
-            state = state - dt * velocity
+            state = state - dt * self._velocity(prepared, state, sigma, velocity_fn)
             mean = self._action_view(state)
             std = self.noise_std * math.sqrt(dt)
             noise = torch.stack(
@@ -765,6 +1034,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         if not torch.isfinite(state).all():
             raise FloatingPointError("Cosmos WAM generated nonfinite video or actions")
         return {
+            **record,
             "actions": self._action_view(state).cpu().contiguous(),
             "state_before": before.cpu(),
             "state_after": after.cpu(),
@@ -801,6 +1071,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             "state_after",
             "action",
         }
+        if "vision_latent" in forward_inputs:
+            required.add("vision_latent")
         if required - forward_inputs.keys():
             raise ValueError(
                 f"Missing Cosmos forward inputs: {required - forward_inputs.keys()}"
@@ -850,6 +1122,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 forward_inputs["image"].detach().cpu().numpy(),
                 prompts,
                 forward_inputs["seed"].reshape(batch_size).tolist(),
+                vision_latent=forward_inputs.get("vision_latent"),
             )
             before = forward_inputs["state_before"].detach().to(self.device)
             after = forward_inputs["state_after"].detach().to(self.device)
@@ -976,6 +1249,17 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                     indices[rows].tolist(),
                 )
             )
+        latents = [batch.pop("vision_latent", None) for batch in batches]
+        vision = {}
+        if latents[0] is not None and all(
+            latent is not None
+            and latent.shape[1:] == latents[0].shape[1:]
+            and latent.dtype == latents[0].dtype
+            for latent in latents
+        ):
+            vision["vision_latent"] = (
+                latents[0] if len(latents) == 1 else torch.cat(latents)
+            )
         rollout = batches[0] if len(batches) == 1 else cat_list_of_dict_tensor(batches)
         actions = rollout["actions"]
         executed = actions[:, : self.num_action_chunks].contiguous()
@@ -984,6 +1268,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             "prev_values": None,
             "forward_inputs": {
                 "image": images.clone(),
+                **vision,
                 "prompt_bytes": prompt_bytes,
                 "prompt_length": prompt_length,
                 "seed": seeds,
@@ -1009,8 +1294,14 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         batch = self._build_batch(
             image, prompt, torch.as_tensor(actions), history_actions=history_actions
         )
-        with self._device_context():
-            generated = self.omni.generate_samples_from_batch(
+        omni = self.omni
+        if callable(getattr(omni, "_can_reuse_inference_text_kv", None)):
+            velocity_fn = self._velocity_fn()
+            if velocity_fn != omni._get_velocity:
+                omni = copy.copy(omni)
+                omni._get_velocity = velocity_fn
+        with self._device_context(), _DISPATCH_LOCKS.setdefault(self.omni.net, RLock()):
+            generated = omni.generate_samples_from_batch(
                 batch,
                 net=self.omni.net,
                 guidance=self.guidance_scale,

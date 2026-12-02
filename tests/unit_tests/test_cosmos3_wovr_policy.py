@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU likelihood and optimizer checks with a small native Cosmos SDK double."""
+"""WoVR rollout, replay, and native Cosmos attention checks."""
 
 import contextlib
+import copy
 import json
 import sys
 from types import ModuleType, SimpleNamespace
@@ -26,6 +27,7 @@ from torch import nn
 
 from rlinf.models.embodiment.cosmos3.wovr_policy import (
     Cosmos3WoVRPolicy,
+    _configure_wovr_lora,
 )
 
 
@@ -136,10 +138,166 @@ class TinyOmni(nn.Module):
         return latent
 
 
+class PackedOmni(TinyOmni):
+    """Single-layer SDK double with separate text and generation streams."""
+
+    projections = (
+        "q_proj_moe_gen",
+        "k_proj_moe_gen",
+        "v_proj_moe_gen",
+        "o_proj_moe_gen",
+    )
+
+    def __init__(self):
+        super().__init__()
+        attention = nn.Module()
+        attention.k_proj = nn.Linear(1, 1)
+        attention.v_proj = nn.Linear(1, 1)
+        attention.k_norm_und_for_gen = nn.Linear(1, 1, bias=False)
+        for name in self.projections:
+            projection = nn.Linear(1, 1, bias=False)
+            nn.init.ones_(projection.weight)
+            setattr(attention, name, projection)
+        attention.dispatch_attention_fn = self.dispatch
+        layer = nn.Module()
+        layer.self_attn = attention.requires_grad_(False)
+        language = self.net.language_model = nn.Module()
+        language.model = nn.Module()
+        language.model.layers = nn.ModuleList([layer])
+        self.tokenizer_vision_gen = nn.Linear(1, 1, bias=False).requires_grad_(False)
+        self.tokenizer_vision_gen.temporal_compression_factor = 4
+        self.config.joint_attn_implementation = "two_way"
+        self.parallel_dims = None
+        self.encodes = self.prefixes = 0
+
+    def _encode_vision_item(self, state, *, num_views):
+        assert num_views == 1
+        self.encodes += 1
+        value = state.float().mean().to(self.tokenizer_vision_gen.weight)
+        return self.tokenizer_vision_gen(value.reshape(1, 1)).float()
+
+    def _prepare_inference_data(self, data_batch, seed, has_negative_prompt):
+        prepared = list(
+            super()._prepare_inference_data(data_batch, seed, has_negative_prompt)
+        )
+        latents = [
+            self._encode_vision_item(video, num_views=1)
+            for [video] in data_batch["video"]
+        ]
+        prepared[1].x0_tokens_vision = latents
+        prepared[1].batch_size = len(seed)
+        prepared[1].is_image_batch = False
+        prepared[1].num_vision_items_per_sample = None
+        for state, latent in zip(prepared[4], latents, strict=True):
+            state[0] = latent.item()
+        prepared[2] = [list(prompt.encode()) for prompt in data_batch["prompt"]]
+        return prepared
+
+    def _can_reuse_inference_text_kv(self, plans, clean, **kwargs):
+        return len(plans) == 1
+
+    def _can_reuse_inference_pack_templates(self, plans, clean):
+        return True
+
+    @staticmethod
+    def dispatch(query, key, value, mask, *, packed_key_states_normalized=None):
+        keys = (
+            key
+            if packed_key_states_normalized is None
+            else packed_key_states_normalized
+        )
+        lengths = query["lengths"]
+        output = torch.cat(
+            [
+                (row @ key_row.T).softmax(-1) @ value_row
+                for row, key_row, value_row in zip(
+                    query["full_only_seq"].split(1),
+                    keys["causal_seq"].split(lengths),
+                    value["causal_seq"].split(lengths),
+                    strict=True,
+                )
+            ]
+        )
+        return dict(query, full_only_seq=output), None
+
+    def _get_velocity(self, *, text_tokens, memory=None, **kwargs):
+        attention = self.net.language_model.model.layers[0].self_attn
+        tokens = (
+            torch.tensor(
+                [token for row in text_tokens for token in row],
+                dtype=self.net.weight.dtype,
+            ).reshape(-1, 1)
+            / 128
+        )
+        gen = self.net.bias[:1].expand(len(text_tokens), 1) + 1
+        for name in self.projections:
+            gen = getattr(attention, name)(gen)
+        if getattr(memory, "kv", None) is not None:
+            keys, values = memory.kv
+            normalized = keys
+        elif memory is not None and memory.is_gen_only():
+            keys = values = tokens[:0]
+            normalized = keys
+        else:
+            self.prefixes += 1
+            keys, values = attention.k_proj(tokens), attention.v_proj(tokens)
+            normalized = attention.k_norm_und_for_gen(keys)
+            if memory is not None:
+                memory.write_for_layer(0, (None, None, normalized[None], values[None]))
+        pack = {
+            "causal_seq": keys,
+            "full_only_seq": gen,
+            "_num_causal_tokens": len(tokens),
+            "lengths": [len(row) for row in text_tokens],
+        }
+        output, _ = attention.dispatch_attention_fn(
+            pack,
+            pack,
+            dict(pack, causal_seq=values),
+            None,
+            packed_key_states_normalized=dict(pack, causal_seq=normalized),
+        )
+        if not kwargs["has_noisy_actions"]:
+            return [output["full_only_seq"]]
+        velocities = super()._get_velocity(text_tokens=text_tokens, **kwargs)
+        for velocity, row in zip(velocities, output["full_only_seq"], strict=True):
+            velocity[4] += row.squeeze()
+        return velocities
+
+    def generate_samples_from_batch(self, batch, **kwargs):
+        video = super().generate_samples_from_batch(batch, **kwargs)["vision"][0]
+
+        class BranchMemory:
+            kv = None
+
+            def is_gen_only(self):
+                return self.kv is not None
+
+            def write_for_layer(self, index, stored):
+                self.kv = (stored[2][0], stored[3][0])
+
+        memory = BranchMemory()
+        for _ in range(2):
+            (velocity,) = self._get_velocity(
+                text_tokens=[list(batch["prompt"][0].encode())],
+                gen_data_clean=SimpleNamespace(
+                    x0_tokens_vision=[video], is_image_batch=False
+                ),
+                sequence_plans=batch["sequence_plan"],
+                has_noisy_actions=False,
+                memory=memory,
+            )
+            video = video + velocity.item()
+        return {"vision": [video]}
+
+
 @pytest.fixture
 def native_sdk(monkeypatch):
     """Supply only the external SDK data builders used by the adapter."""
     prefix = "cosmos_framework.data.generator.action.utils"
+    attention = ModuleType("cosmos_framework.model.generator.mot.attention")
+    attention.dispatch_attention = PackedOmni.dispatch
+    monkeypatch.setitem(sys.modules, attention.__name__, attention)
     modules = {
         "action_processing": {
             "ActionProcessingRecord": lambda **kwargs: SimpleNamespace(**kwargs),
@@ -152,7 +310,12 @@ def native_sdk(monkeypatch):
         },
         "domain_utils": {"get_domain_id": lambda name: 5},
         "transforms": {
-            "build_sequence_plan_from_mode": lambda **kwargs: SimpleNamespace(**kwargs)
+            "build_sequence_plan_from_mode": lambda **kwargs: SimpleNamespace(
+                **kwargs,
+                condition_frame_indexes_vision=[0],
+                condition_frame_indexes_action=[],
+                action_start_frame_offset=0,
+            )
         },
     }
 
@@ -235,6 +398,421 @@ def test_rollout_tensor_records_replay_with_live_gradients(policy, image):
     ]
     obs["main_images"].fill_(255)
     assert torch.all(inputs["image"] == 120)
+
+
+@pytest.mark.parametrize("train_edge_norm", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_frozen_cache_replay_is_bitwise_identical(
+    native_sdk, image, train_edge_norm, dtype
+):
+    torch.manual_seed(47)
+    omni = PackedOmni().to(dtype)
+    omni.net.language_model.model.layers[0].self_attn.k_norm_und_for_gen.requires_grad_(
+        train_edge_norm
+    )
+    original = copy.deepcopy(omni)
+    original._can_reuse_inference_text_kv = None
+    reference, cached = [
+        Cosmos3WoVRPolicy(
+            model, num_action_chunks=4, num_inference_steps=30, noise_std=0.2
+        )
+        for model in (original, omni)
+    ]
+    obs = observations(image)
+    obs["main_images"][1].fill_(75)
+    torch.manual_seed(12)
+    actions, expected = reference.predict_action_batch(obs)
+    torch.manual_seed(12)
+    actual_actions, actual = cached.predict_action_batch(obs)
+
+    def bits(tensor):
+        return tensor.contiguous().view(torch.uint8)
+
+    assert torch.equal(bits(actual_actions), bits(actions))
+    assert torch.equal(bits(actual["prev_logprobs"]), bits(expected["prev_logprobs"]))
+    for name in ("state_before", "state_after", "seed"):
+        assert torch.equal(
+            bits(actual["forward_inputs"][name]), bits(expected["forward_inputs"][name])
+        )
+    assert omni.prefixes == 2
+    assert original.prefixes == 120
+    legacy = dict(expected["forward_inputs"])
+    del legacy["vision_latent"]
+    for _ in range(2):
+        ref_scores = reference(forward_inputs=legacy)["logprobs"]
+        scores = cached(forward_inputs=actual["forward_inputs"])["logprobs"]
+        assert torch.equal(bits(ref_scores), bits(scores))
+        for model, result in ((reference, ref_scores), (cached, scores)):
+            model.zero_grad(set_to_none=True)
+            result.sum().backward()
+        for base, opt in zip(original.parameters(), omni.parameters(), strict=True):
+            if base.grad is None:
+                assert opt.grad is None
+            else:
+                assert torch.equal(bits(opt.grad), bits(base.grad))
+    assert omni.encodes == 2 and original.encodes == 6
+    assert omni.prefixes == (6 if train_edge_norm else 4)
+    if train_edge_norm:
+        assert (
+            omni.net.language_model.model.layers[0]
+            .self_attn.k_norm_und_for_gen.weight.grad.abs()
+            .sum()
+            > 0
+        )
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(),
+    reason="Cosmos attention needs NVIDIA CUDA",
+)
+@pytest.mark.parametrize("layout", ["singleton", "duplicate", "heterogeneous"])
+@pytest.mark.parametrize(
+    "training", ["inference", "generation", "train_edge_norm", "lora"]
+)
+def test_native_edge_two_way_prefix(training, layout):
+    pytest.importorskip("cosmos_framework")
+    from cosmos_framework.model.generator.mot.attention import build_packed_sequence
+    from cosmos_framework.model.generator.mot.unified_mot import (
+        Nemotron3DenseVLMoTConfig,
+        Nemotron3DenseVLTextForCausalLM,
+    )
+    from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+    from cosmos_framework.model.generator.utils.data_and_condition import (
+        GenerationDataClean,
+    )
+
+    config = Nemotron3DenseVLMoTConfig(
+        {
+            "vocab_size": 32,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+        },
+        qk_norm_for_text=False,
+    )
+    config.use_und_k_norm_for_gen = True
+    torch.manual_seed(37)
+    model = Nemotron3DenseVLTextForCausalLM(config).to("cuda", torch.bfloat16).eval()
+    grad_enabled = training != "inference"
+    for name, param in model.named_parameters():
+        param.requires_grad_(
+            "moe_gen" in name
+            or (
+                training in ("inference", "train_edge_norm")
+                and "k_norm_und_for_gen" in name
+            )
+        )
+    if training == "lora":
+        net = nn.Module()
+        net.language_model = model
+        _configure_wovr_lora(net, {"lora_rank": 4, "lora_alpha": 8})
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                assert param.requires_grad == ("moe_gen.lora_" in name)
+                if "lora_B" in name:
+                    param.normal_(std=0.02)
+    lengths = [(7, 11), (4, 13)] if layout == "heterogeneous" else [(7, 11)]
+    text = [
+        torch.randn(size, 128, device="cuda", dtype=torch.bfloat16)
+        for size, _ in lengths
+    ]
+    gen_rows = [
+        torch.randn(size, 128, device="cuda", dtype=torch.bfloat16)
+        for _, size in lengths
+    ]
+    clean = GenerationDataClean(
+        batch_size=len(lengths), is_image_batch=True, x0_tokens_vision=gen_rows
+    )
+    if layout == "duplicate":
+        clean = OmniMoTModel._duplicate_gen_data_clean(clean)
+        text *= 2
+        lengths *= 2
+    gen = torch.cat(clean.x0_tokens_vision).requires_grad_()
+    sample_lens = [und + noisy for und, noisy in lengths]
+    positions = torch.cat([torch.arange(size, device="cuda") for size in sample_lens])
+    causal = torch.cat(
+        [
+            torch.arange(size, device="cuda") < und
+            for (und, _), size in zip(lengths, sample_lens, strict=True)
+        ]
+    )
+
+    memories = []
+
+    def forward(tokens, memory=None, **kwargs):
+        memories.append(memory)
+        pack, mask, metadata = build_packed_sequence(
+            "two_way",
+            packed_sequence=torch.cat(
+                [
+                    part
+                    for pair in zip(
+                        text, tokens.split([size for _, size in lengths]), strict=True
+                    )
+                    for part in pair
+                ]
+            ),
+            attn_modes=["causal", "full"] * len(lengths),
+            split_lens=[size for pair in lengths for size in pair],
+            sample_lens=sample_lens,
+            packed_und_token_indexes=causal.nonzero().flatten(),
+            packed_gen_token_indexes=(~causal).nonzero().flatten(),
+            num_heads=2,
+            head_dim=64,
+            num_layers=2,
+            is_image_batch=True,
+            full_seq_alignment=8,
+            causal_seq_alignment=8,
+            skip_natten_metadata=memory is not None
+            and not memory.requires_natten_metadata(),
+        )
+        output, _ = model(pack, mask, positions, metadata, memory=memory)
+        return output["full_only_seq"][: len(gen)]
+
+    omni = TinyOmni().to("cuda")
+    omni.net.language_model = model
+    omni.config.joint_attn_implementation = "two_way"
+    omni.config.sound_gen = False
+    omni.parallel_dims = None
+    omni._get_velocity = forward
+    omni._can_reuse_inference_pack_templates = (
+        OmniMoTModel._can_reuse_inference_pack_templates.__get__(omni)
+    )
+    omni._can_reuse_inference_text_kv = (
+        OmniMoTModel._can_reuse_inference_text_kv.__get__(omni)
+    )
+    policy = Cosmos3WoVRPolicy(omni, num_action_chunks=4)
+    plan = SimpleNamespace(
+        condition_frame_indexes_vision=[0],
+        condition_frame_indexes_action=[],
+        action_start_frame_offset=1,
+    )
+    args = {
+        "gen_data_clean": clean,
+        "sequence_plans": [plan] * len(lengths),
+        "text_tokens": [list(range(size)) for size, _ in lengths],
+        "has_noisy_actions": True,
+    }
+    with torch.set_grad_enabled(grad_enabled):
+        expected = forward(gen)
+        policy._velocity_fn()(tokens=-gen, **args)
+        actual = policy._velocity_fn()(tokens=gen, **args)
+        assert memories[:2] == [None, None]
+        assert (memories[2] is None) == (training == "train_edge_norm")
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        if grad_enabled:
+            params = [gen, *(p for p in model.parameters() if p.requires_grad)]
+            reference = torch.autograd.grad(expected.sum(), params)
+            gradients = torch.autograd.grad(actual.sum(), params)
+            for got, want in zip(gradients, reference, strict=True):
+                assert torch.equal(
+                    got.contiguous().view(torch.uint8),
+                    want.contiguous().view(torch.uint8),
+                )
+
+
+def test_prefix_lru_dynamics_and_device_invalidation(native_sdk, image):
+    from rlinf.envs.sim.world_model.backend.cosmos3 import Cosmos3Backend
+
+    omni = PackedOmni()
+    norm = omni.net.language_model.model.layers[0].self_attn.k_norm_und_for_gen
+    norm.requires_grad_(True)
+    original = copy.deepcopy(omni)
+    original._can_reuse_inference_text_kv = None
+    cached, reference = [
+        Cosmos3WoVRPolicy(model, num_action_chunks=4) for model in (omni, original)
+    ]
+    actions = torch.zeros(4, 10)
+    for prompt in ("a", "b", "c", "d", "a", "e", "a", "b"):
+        np.testing.assert_array_equal(
+            cached.generate_dynamics(image, prompt, actions, 7),
+            reference.generate_dynamics(image, prompt, actions, 7),
+        )
+    assert omni.prefixes == 6
+    with torch.no_grad():
+        norm.weight.add_(1)
+    original.load_state_dict(omni.state_dict())
+    np.testing.assert_array_equal(
+        cached.generate_dynamics(image, "b", actions, 7),
+        reference.generate_dynamics(image, "b", actions, 7),
+    )
+    assert omni.prefixes == 7
+    backend = object.__new__(Cosmos3Backend)
+    backend.model, backend.device = cached, torch.device("cpu")
+    backend.offload()
+    backend.onload()
+    assert not cached._text_prefixes
+    cached.generate_dynamics(image, "b", actions, 7)
+    assert omni.prefixes == 8
+    weights = copy.deepcopy(cached.state_dict())
+    cached.to("meta")
+    assert not cached._text_prefixes
+    cached.to_empty(device="cpu")
+    cached.load_state_dict(weights)
+    cached.generate_dynamics(image, "b", actions, 7)
+    assert omni.prefixes == 9
+
+
+def test_ineligible_layout_and_unfrozen_vae_use_serial_path(native_sdk, image):
+    omni = PackedOmni()
+    omni._can_reuse_inference_text_kv = lambda *args, **kwargs: False
+    omni.tokenizer_vision_gen.requires_grad_(True)
+    policy = Cosmos3WoVRPolicy(omni, num_action_chunks=4, num_inference_steps=2)
+    _, result = policy.predict_action_batch(observations(image, 1))
+    inputs = result["forward_inputs"]
+    assert "vision_latent" not in inputs
+    policy(forward_inputs=inputs)["logprobs"].sum().backward()
+    assert omni.encodes == 2 and omni.prefixes == 6
+
+
+def test_batched_latents_and_reordered_actor_replay(native_sdk, distinct_observations):
+    pytest.importorskip("cosmos_framework.utils.generator.lora")
+    torch.manual_seed(13)
+    omni = PackedOmni()
+    _configure_wovr_lora(omni.net, {"lora_rank": 2, "lora_alpha": 4})
+    adapters = []
+    for name, param in omni.named_parameters():
+        assert param.requires_grad == ("moe_gen.lora_" in name)
+        if param.requires_grad:
+            adapters.append(param)
+        if "lora_B" in name:
+            nn.init.constant_(param, 0.1)
+    assert len(adapters) == 8
+    policy = Cosmos3WoVRPolicy(
+        omni,
+        num_action_chunks=4,
+        num_inference_steps=3,
+        rollout_batch_size=2,
+        guidance_scale=1,
+    )
+    _, rollout = policy.predict_action_batch(distinct_observations)
+    inputs = rollout["forward_inputs"]
+    assert inputs["vision_latent"].shape == (5, 1, 1)
+    assert omni.encodes == 5 and omni.prefixes == 3
+    order = [2, 0, 3]
+    batch = {name: tensor[order] for name, tensor in inputs.items()}
+    scores = policy(forward_inputs=batch)["logprobs"]
+    actual = policy(forward_inputs=batch)["logprobs"]
+    assert omni.encodes == 5 and omni.prefixes == 4
+    del batch["vision_latent"]
+    omni._can_reuse_inference_text_kv = None
+    expected = policy(forward_inputs=batch)["logprobs"]
+    assert omni.encodes == 8 and omni.prefixes == 5
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(scores.view(torch.uint8), expected.view(torch.uint8))
+    reference = torch.autograd.grad(expected.sum(), adapters)
+    for got, want in zip(
+        torch.autograd.grad(actual.sum(), adapters), reference, strict=True
+    ):
+        assert got.count_nonzero() and torch.equal(
+            got.view(torch.uint8), want.view(torch.uint8)
+        )
+
+
+def test_batched_ode_keys_include_later_rows(native_sdk, image):
+    omni = PackedOmni()
+    reference = copy.deepcopy(omni)
+    reference._can_reuse_inference_text_kv = None
+    cached, baseline = [
+        Cosmos3WoVRPolicy(
+            model,
+            num_action_chunks=4,
+            num_inference_steps=3,
+            camera_mode="image",
+            rollout_batch_size=2,
+            eval_flow_ode=True,
+            guidance_scale=1,
+        )
+        for model in (omni, reference)
+    ]
+    obs = observations(image)
+    obs["policy_seeds"] = torch.tensor([4, 7])
+    for prompt, misses in [("short", 1), ("other", 2), ("short", 2)]:
+        obs["task_descriptions"][1] = prompt
+        actual, _ = cached.predict_action_batch(obs, mode="eval")
+        expected, _ = baseline.predict_action_batch(obs, mode="eval")
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        assert omni.prefixes == misses
+    omni.parallel_dims = SimpleNamespace(cp_enabled=True)
+    cached.predict_action_batch(obs, mode="eval")
+    assert omni.prefixes == 5
+
+
+def test_kir_prefix_and_weight_publication(native_sdk, image):
+    from rlinf.envs.sim.world_model.backend.cosmos3 import Cosmos3Backend
+
+    omni = PackedOmni()
+    reference = copy.deepcopy(omni)
+    reference._can_reuse_inference_text_kv = None
+    cached, baseline = [
+        Cosmos3WoVRPolicy(model, num_action_chunks=4) for model in (omni, reference)
+    ]
+    backend = object.__new__(Cosmos3Backend)
+    backend.model, backend.device, backend.weight_version = (
+        cached,
+        torch.device("cpu"),
+        0,
+    )
+    actions = torch.zeros(4, 10)
+    history = np.stack([image] * 5)
+    for context, previous, misses in [
+        (image, None, 1),
+        (history, actions, 2),
+        (image, None, 2),
+        (history, actions, 2),
+    ]:
+        backend.onload()
+        actual = cached.generate_dynamics(
+            context, "move", actions, 13, history_actions=previous
+        )
+        expected = baseline.generate_dynamics(
+            context, "move", actions, 13, history_actions=previous
+        )
+        np.testing.assert_array_equal(actual, expected)
+        assert omni.prefixes == misses
+    backend.on_weights_updated(1)
+    cached.generate_dynamics(history, "move", actions, 13, history_actions=actions)
+    assert omni.prefixes == 3
+
+
+@pytest.mark.parametrize("objective", ["wam", "forward_dynamics"])
+def test_sft_batch_keeps_ground_truth_targets(native_sdk, image, objective):
+    omni = PackedOmni()
+    omni.tokenize_text = lambda caption: [torch.tensor(list(caption.encode()))]
+    policy = Cosmos3WoVRPolicy(omni, num_action_chunks=4, camera_mode="image")
+    future = np.stack([image + offset for offset in range(1, 5)])
+    actions = torch.arange(40).reshape(4, 10).float()
+    if objective == "wam":
+        sample = {
+            "mode": "wam",
+            "video": torch.from_numpy(np.concatenate([image[None], future])).permute(
+                3, 0, 1, 2
+            ),
+            "ai_caption": "move",
+            "action": actions,
+            "conditioning_fps": 20,
+            "viewpoint": "third_person",
+        }
+    else:
+        sample = {
+            "context": np.stack([image] * 5),
+            "task": "move",
+            "actions": actions,
+            "history_actions": -actions,
+            "future": future,
+        }
+    batch = policy.prepare_sft_batch([sample, sample])
+    assert batch["mode"] == [objective] * 2
+    for [video], [action], [tokens] in zip(
+        batch["video"], batch["action"], batch["text_token_ids"], strict=True
+    ):
+        np.testing.assert_array_equal(video[:, -4:].permute(1, 2, 3, 0), future)
+        assert torch.equal(action[-4:, :10], actions)
+        assert tokens.numel() > 0
+    assert omni.encodes == omni.prefixes == 0
 
 
 def test_libero_both_cameras_are_used_for_sampling_and_replay(native_sdk):
