@@ -594,6 +594,24 @@ def test_canonical_libero_v3_windows_and_action_resolution(tmp_path):
         torch.testing.assert_close(sample["action"], ref[index]["action"])
         torch.testing.assert_close(sample["video"], ref[index]["video"])
     assert wam[6]["ai_caption"] == "task 1"
+
+    from omegaconf import OmegaConf
+
+    from rlinf.data.datasets.cosmos3_keyframes import Cosmos3KeyframeDataset
+
+    (tmp_path / "collection.json").write_text(
+        json.dumps({"shards": [str(p) for p in roots]})
+    )
+    entries = [
+        {"shard": p.name, "episode_index": 0, "frame_index": 5, "history_length": 4}
+        for p in roots
+    ]
+    reset_cfg = OmegaConf.create({"root": str(tmp_path), "keyframes": entries})
+    resets = Cosmos3KeyframeDataset(reset_cfg, (16, 32), condition_frame_length=5)
+    assert [resets[i]["task"] for i in range(2)] == ["task 0", "task 1"]
+    del reset_cfg.keyframes[0]["shard"]
+    with pytest.raises(ValueError, match="requires a shard"):
+        Cosmos3KeyframeDataset(reset_cfg, (16, 32), condition_frame_length=5)
     for history in [0, 4]:
         wm = Cosmos3LeRobotV3Dataset(
             roots, mode="forward_dynamics", history=history, **config
@@ -797,6 +815,36 @@ def test_v3_reads_episode_offsets_in_shared_video_and_parquet(tmp_path):
         image_size=(16, 32),
         camera_mode="concat_view",
     )
+    from omegaconf import OmegaConf
+
+    from rlinf.data.datasets.cosmos3_keyframes import Cosmos3KeyframeDataset
+
+    resets = Cosmos3KeyframeDataset(
+        OmegaConf.create(
+            {
+                "root": str(root),
+                "keyframes": [
+                    {"episode_index": 1, "frame_index": 4, "history_length": 4}
+                ],
+            }
+        ),
+        (16, 32),
+        condition_frame_length=5,
+    )
+    kir = resets[0]
+    np.testing.assert_allclose(
+        kir["start_items"][0]["image"][0, 0, 0] * 255, 96, atol=2
+    )
+    np.testing.assert_allclose(
+        [item["image"][0, 0, 0].item() * 255 for item in kir["target_items"]],
+        [112, 128, 144, 160],
+        atol=2,
+    )
+    np.testing.assert_array_equal(
+        [item["action"].tolist() for item in kir["target_items"]],
+        table["cosmos_action"].to_pylist()[6:10],
+    )
+
     assert len(ds) == 4
     sample = ds[3]
     assert sample["future"].shape == (4, 16, 32, 3)

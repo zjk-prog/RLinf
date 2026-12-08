@@ -45,7 +45,137 @@ class _Episode:
     cameras: list[tuple[Path, float]]
     timestamps: np.ndarray
     actions: torch.Tensor
-    starts: np.ndarray
+    valid: np.ndarray
+
+    def decode_views(self, frame_ids: np.ndarray) -> list[torch.Tensor]:
+        from lerobot.datasets.video_utils import decode_video_frames
+
+        return [
+            decode_video_frames(
+                path, (self.timestamps[frame_ids] + offset).tolist(), tolerance_s=1e-4
+            )
+            for path, offset in self.cameras
+        ]
+
+
+class LeRobotV3Episodes:
+    """Locate episode-local frames and outgoing actions in shared v3 files."""
+
+    def __init__(
+        self,
+        root: Path,
+        camera_keys: list[str],
+        *,
+        prefer_cosmos_action: bool = True,
+        action_stats_path: str | Path | None = None,
+        fps: int | None = None,
+    ) -> None:
+        self.root = root
+        self.camera_keys = camera_keys
+        self.prefer_cosmos_action = prefer_cosmos_action
+        self.action_stats_path = action_stats_path
+        self.quantiles = None
+        self.cached_path = None
+        self.info = json.loads((root / "meta/info.json").read_text())
+        if self.info["codebase_version"] != "v3.0" or (
+            fps is not None and self.info["fps"] != fps
+        ):
+            raise ValueError(
+                f"Expected LeRobot v3.0 at {fps or 'native'} fps, got {root}: "
+                f"{self.info['codebase_version']}, {self.info['fps']} fps"
+            )
+        episode_columns = [
+            "episode_index",
+            "tasks",
+            "data/chunk_index",
+            "data/file_index",
+            "dataset_from_index",
+            "length",
+        ]
+        episode_columns.extend(
+            f"videos/{key}/{field}"
+            for key in camera_keys
+            for field in ("chunk_index", "file_index", "from_timestamp")
+        )
+        self.records = {}
+        for path in sorted((root / "meta/episodes").glob("chunk-*/file-*.parquet")):
+            for row in pq.read_table(path, columns=episode_columns).to_pylist():
+                index = row["episode_index"]
+                if index in self.records:
+                    raise ValueError(f"Duplicate episode {index} in {root}")
+                self.records[index] = row
+
+    def read(self, episode_index: int) -> _Episode:
+        """Read one episode, keeping at most one shared frame parquet in memory."""
+        if episode_index not in self.records:
+            raise ValueError(f"Unknown episode {episode_index} in {self.root}")
+        row = self.records[episode_index]
+        path = self.root / self.info["data_path"].format(
+            chunk_index=row["data/chunk_index"], file_index=row["data/file_index"]
+        )
+        if path != self.cached_path:
+            parquet = pq.ParquetFile(path)
+            names = parquet.schema_arrow.names
+            column = (
+                "cosmos_action"
+                if self.prefer_cosmos_action and "cosmos_action" in names
+                else "action"
+            )
+            self.table = parquet.read(
+                columns=["index", "timestamp", column]
+                + (["action_valid"] if "action_valid" in names else [])
+            )
+            self.cached_path = path
+        table = self.table
+        first = table["index"][0].as_py()
+        offset = row["dataset_from_index"] - first
+        n = row["length"]
+        if offset < 0 or offset + n > len(table):
+            raise ValueError(
+                f"Invalid frame range for episode {episode_index} in {path}"
+            )
+        rows = table.slice(offset, n)
+        if not np.array_equal(
+            rows["index"].to_numpy(), row["dataset_from_index"] + np.arange(n)
+        ):
+            raise ValueError(
+                f"Invalid frame range for episode {episode_index} in {path}"
+            )
+        direct = "cosmos_action" in rows.column_names
+        column = "cosmos_action" if direct else "action"
+        raw = np.asarray(rows[column].to_pylist(), dtype=np.float32)
+        if raw.shape != (n, 10 if direct else 7):
+            raise ValueError(f"Unexpected {column} shape in {path}: {raw.shape}")
+        if direct:
+            actions = torch.from_numpy(raw)
+        else:
+            if self.quantiles is None:
+                self.quantiles = load_quantiles(self.action_stats_path)
+            actions = normalize_libero_actions(
+                raw, self.quantiles, signed_gripper=has_signed_gripper(self.info)
+            )
+        cameras = []
+        for key in self.camera_keys:
+            prefix = f"videos/{key}/"
+            video = self.info["video_path"].format(
+                video_key=key,
+                chunk_index=row[prefix + "chunk_index"],
+                file_index=row[prefix + "file_index"],
+            )
+            cameras.append((self.root / video, row[prefix + "from_timestamp"]))
+        valid = (
+            rows["action_valid"].to_numpy().astype(bool)
+            if "action_valid" in rows.column_names
+            else np.ones(n, dtype=bool)
+        )
+        return _Episode(
+            row["tasks"][0],
+            self.info["fps"],
+            cameras,
+            rows["timestamp"].to_numpy(),
+            actions,
+            valid,
+        )
 
 
 class Cosmos3LeRobotV3Dataset(Dataset):
@@ -123,33 +253,16 @@ class Cosmos3LeRobotV3Dataset(Dataset):
         roots = [Path(root).expanduser().resolve() for root in roots]
         if not roots or len(set(roots)) != len(roots):
             raise ValueError("Expected distinct LeRobot dataset roots")
-        episode_columns = [
-            "episode_index",
-            "tasks",
-            "data/chunk_index",
-            "data/file_index",
-            "dataset_from_index",
-            "length",
-        ]
-        episode_columns.extend(
-            f"videos/{key}/{field}"
-            for key in camera_keys
-            for field in ("chunk_index", "file_index", "from_timestamp")
-        )
         records = []
         for root in roots:
-            info = json.loads((root / "meta/info.json").read_text())
-            if info["codebase_version"] != "v3.0" or (
-                fps is not None and info["fps"] != fps
-            ):
-                raise ValueError(
-                    f"Expected LeRobot v3.0 at {fps or 'native'} fps, got {root}: {info['codebase_version']}, {info['fps']} fps"
-                )
-            for path in sorted((root / "meta/episodes").glob("chunk-*/file-*.parquet")):
-                records.extend(
-                    (root, info, row)
-                    for row in pq.read_table(path, columns=episode_columns).to_pylist()
-                )
+            source = LeRobotV3Episodes(
+                root,
+                camera_keys,
+                prefer_cosmos_action=prefer_cosmos_action,
+                action_stats_path=action_stats_path,
+                fps=fps,
+            )
+            records.extend((source, index) for index in source.records)
         n_val = (
             min(len(records) - 1, max(1, round(len(records) * val_ratio)))
             if val_ratio and records
@@ -160,90 +273,33 @@ class Cosmos3LeRobotV3Dataset(Dataset):
             if split != "full"
             else set()
         )
-        self.episodes: list[_Episode] = []
+        self.episodes: list[tuple[_Episode, np.ndarray]] = []
         self.ends: list[int] = []
-        cached_path = None
-        quantiles = None
-        for i, (root, info, row) in enumerate(records):
+        for i, (source, index) in enumerate(records):
             if split != "full" and ((i in validation) != (split == "val")):
                 continue
-            path = root / info["data_path"].format(
-                chunk_index=row["data/chunk_index"], file_index=row["data/file_index"]
+            episode = source.read(index)
+            starts = np.arange(
+                0, len(episode.actions) - horizon, stride, dtype=np.int64
             )
-            if path != cached_path:
-                parquet = pq.ParquetFile(path)
-                names = parquet.schema_arrow.names
-                direct = prefer_cosmos_action and "cosmos_action" in names
-                column = "cosmos_action" if direct else "action"
-                table = parquet.read(
-                    columns=["index", "timestamp", column]
-                    + (["action_valid"] if "action_valid" in names else [])
-                )
-                first = table["index"][0].as_py()
-                cached_path = path
-            offset = row["dataset_from_index"] - first
-            n = row["length"]
-            rows = table.slice(offset, n)
-            if len(rows) != n or not np.array_equal(
-                rows["index"].to_numpy(), row["dataset_from_index"] + np.arange(n)
-            ):
-                raise ValueError(
-                    f"Invalid frame range for episode {row['episode_index']} in {path}"
-                )
-            starts = np.arange(0, n - horizon, stride, dtype=np.int64)
-            if "action_valid" in rows.column_names:
-                invalid = np.r_[
-                    0, np.cumsum(~rows["action_valid"].to_numpy().astype(bool))
-                ]
-                starts = starts[
-                    invalid[starts + horizon]
-                    == invalid[np.maximum(0, starts - self.history)]
-                ]
-            if not len(starts):
-                continue
-            raw = np.asarray(rows[column].to_pylist(), dtype=np.float32)
-            if raw.shape != (n, 10 if direct else 7):
-                raise ValueError(f"Unexpected {column} shape in {path}: {raw.shape}")
-            if direct:
-                actions = torch.from_numpy(raw)
-            else:
-                if quantiles is None:
-                    quantiles = load_quantiles(action_stats_path)
-                actions = normalize_libero_actions(
-                    raw, quantiles, signed_gripper=has_signed_gripper(info)
-                )
-            cameras = []
-            for key in camera_keys:
-                prefix = f"videos/{key}/"
-                video = info["video_path"].format(
-                    video_key=key,
-                    chunk_index=row[prefix + "chunk_index"],
-                    file_index=row[prefix + "file_index"],
-                )
-                cameras.append((root / video, row[prefix + "from_timestamp"]))
-            self.episodes.append(
-                _Episode(
-                    row["tasks"][0],
-                    info["fps"],
-                    cameras,
-                    rows["timestamp"].to_numpy(),
-                    actions,
-                    starts,
-                )
-            )
-            self.ends.append((self.ends[-1] if self.ends else 0) + len(starts))
+            invalid = np.r_[0, np.cumsum(~episode.valid)]
+            starts = starts[
+                invalid[starts + horizon]
+                == invalid[np.maximum(0, starts - self.history)]
+            ]
+            if len(starts):
+                self.episodes.append((episode, starts))
+                self.ends.append((self.ends[-1] if self.ends else 0) + len(starts))
 
     def __len__(self) -> int:
         return self.ends[-1] if self.ends else 0
 
     def __getitem__(self, index: int) -> dict:
-        from lerobot.datasets.video_utils import decode_video_frames
-
         if not 0 <= index < len(self):
             raise IndexError(index)
         ep = bisect_right(self.ends, index)
-        episode = self.episodes[ep]
-        start = episode.starts[index - (self.ends[ep - 1] if ep else 0)]
+        episode, starts = self.episodes[ep]
+        start = starts[index - (self.ends[ep - 1] if ep else 0)]
         stop = start + self.horizon
         past = max(0, start - self.history)
         context = (
@@ -255,12 +311,7 @@ class Cosmos3LeRobotV3Dataset(Dataset):
             [*context, *range(start + 1, stop + 1)], return_inverse=True
         )
         views = []
-        for path, offset in episode.cameras:
-            frames = decode_video_frames(
-                path,
-                (episode.timestamps[frame_ids] + offset).tolist(),
-                tolerance_s=1e-4,
-            )
+        for frames in episode.decode_views(frame_ids):
             if frames.shape[-2:] != self.view_size:
                 frames = F.interpolate(
                     frames, self.view_size, mode="bilinear", align_corners=False

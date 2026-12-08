@@ -125,6 +125,7 @@ class Cosmos3Backend:
                 cfg.dataset,
                 cfg.image_size,
                 enable_kir=cfg.get("enable_kir", True),
+                action_stats_path=cfg.get("action_stats_path"),
                 condition_frame_length=cfg.condition_frame_length,
                 camera_mode=OmegaConf.select(
                     cfg, "model_cfg.camera_mode", default="concat_view"

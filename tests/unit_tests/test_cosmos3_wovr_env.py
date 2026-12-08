@@ -567,6 +567,82 @@ def test_parquet_manifest_mixes_initial_and_kir_starts(
     assert initial_only.reset_weights is None
 
 
+@pytest.mark.parametrize(
+    "camera_mode,native", [("image", True), ("concat_view", False)]
+)
+def test_v3_reset_uses_incoming_actions_through_world_model(
+    config, simulator, tmp_path, camera_mode, native
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pytest.importorskip("lerobot.datasets.video_utils")
+    if not native:
+        pytest.importorskip("cosmos_framework")
+    from rlinf.data.datasets.cosmos3.lerobot_v3_writer import Cosmos3LeRobotV3Writer
+
+    root = tmp_path / "rollout"
+    stats = tmp_path / "quantiles.json"
+    stats.write_text(json.dumps({"global_raw": {"q01": [-5] * 10, "q99": [5] * 10}}))
+    writer = Cosmos3LeRobotV3Writer(root, action_stats_path=stats)
+    pixels = np.arange(7, dtype=np.uint8) * 10
+    rgb = np.broadcast_to(pixels[:, None, None, None], (7, 16, 16, 3))
+    controls = np.zeros((6, 7), np.float32)
+    controls[:, 0] = np.arange(6)
+    policy_actions = np.arange(60, dtype=np.float32).reshape(6, 10)
+    path = writer.add_episode(
+        "move the bowl",
+        controls,
+        rgb,
+        wrist_images=rgb + 60,
+        cosmos_actions=policy_actions if native else None,
+    )
+    writer.finish()
+    table = pq.read_table(path)
+    expected = torch.tensor(table["cosmos_action"].to_pylist())
+    if not native:
+        table = table.drop(["cosmos_action"])
+    # Only the four transitions arriving at frames 3..6 are needed for the terminal reset.
+    table = table.set_column(
+        table.schema.get_field_index("action_valid"),
+        "action_valid",
+        pa.array([True, False, True, True, True, True, False]),
+    )
+    pq.write_table(table, path)
+    config.dataset.root = str(root)
+    config.dataset.keyframes = [
+        {"episode_index": 0, "frame_index": 0},
+        {"episode_index": 0, "frame_index": 6, "history_length": 4},
+        {"episode_index": 0, "frame_index": 1, "history_length": 4},
+        {"episode_index": 0, "frame_index": 5, "history_length": 4},
+        {"episode_index": 0, "frame_index": 7},
+    ]
+    config.action_stats_path = str(stats)
+    config.use_fixed_reset_state_ids = False
+    config.condition_frame_length = 5
+    config.num_frames = 9
+    config.model_cfg.camera_mode = camera_mode
+    simulator.temporal_factor = 4
+    env = make_env(config, simulator)
+    obs, _ = env.reset(episode_indices=[2, 1])
+    np.testing.assert_allclose(obs["main_images"][:, 0, 0, 0], [10, 60], atol=2)
+    env.chunk_step(actions([[30] * 4] * 2))
+    early, terminal = simulator.omni.batches
+    torch.testing.assert_close(
+        early["action"][0][0][:4, :10], torch.cat((torch.zeros(3, 10), expected[:1]))
+    )
+    torch.testing.assert_close(terminal["action"][0][0][:4, :10], expected[2:6])
+    assert terminal["action"][0][0][4, 0] == 30
+    context = terminal["video"][0][0][0, :5, 0]
+    np.testing.assert_allclose(context[:, 0], [0, 30, 40, 50, 60], atol=2)
+    if camera_mode == "concat_view":
+        np.testing.assert_allclose(context[:, -1], [60, 90, 100, 110, 120], atol=2)
+    with pytest.raises(ValueError, match="Invalid KIR history"):
+        env.dataset[3]
+    with pytest.raises(ValueError, match="outside episode"):
+        env.dataset[4]
+
+
 def test_existing_rlinf_resnet_checkpoint_contract(config, simulator, tmp_path):
     from rlinf.models.embodiment.reward.resnet_reward_model import ResNetRewardModel
 

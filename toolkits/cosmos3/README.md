@@ -77,6 +77,8 @@ On baidu-h800, launch the [single-view recipe](../../examples/embodiment/config/
 bash examples/embodiment/run_cosmos3_wovr.sh --config-name cosmos3_wovr_edge_third
 ```
 
+For LeRobot v3 resets, set `env.train.dataset.root` to a v3 dataset directory or a PACE collection root. For a collection, add the shard directory name (for example, `"shard": "shard-001"`) to each manifest entry. Episode IDs are local to the shard and frame indices are local to the episode. With `frame_index: 84` and `history_length: 4`, Cosmos conditions on frame 0 and frames 81–84 with the actions from rows 80–83. At the start of an episode, missing history repeats frame 0 with zero actions. Curated v2 resets already store each local frame's incoming action.
+
 The recipe initializes the actor, rollout, and shared simulator from the online tensors in the step-3000 SFT checkpoint. `actor.model.model_path` supplies the native config and processor. Set `COSMOS3_EDGE_THIRD_SFT_WEIGHTS` to select another compatible `full_weights.pt`. The actor attaches native LoRA after the restore. Initial resets, KIR history, generated observations, and the reward classifier use the full 256×256 third-person view.
 
 Set `runner.val_check_interval` to a positive number of updates to enable periodic evaluation in LIBERO physics. The evaluation uses Euler Flow ODE with four steps and shift 1. Training retains per-step action exploration for GRPO. Set `COSMOS3_EDGE_THIRD_ACTION_STATS` to override the checkpoint's LIBERO action statistics.
