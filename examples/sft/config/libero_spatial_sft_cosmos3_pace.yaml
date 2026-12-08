@@ -11,12 +11,15 @@ data:
   train_data_paths: ???
   data_type: pace
   num_workers: 0
+  split: train
   pace:
     update_probability: 1.0
-    wam_data_paths: ${oc.env:COSMOS3_PACE_WAM_DATA,${oc.env:COSMOS3_PROJECT_DIR,..}/../datasets/LIBERO_LeRobot_v3/libero_spatial}
+    # Both objectives use train_data_paths unless a separate WAM root is supplied.
+    wam_data_paths: ${oc.env:COSMOS3_PACE_WAM_DATA,null}
     history: 4
     stride: 4
-    action_stats_path: ${oc.env:COSMOS3_EDGE_THIRD_ACTION_STATS,${oc.env:COSMOS3_PROJECT_DIR,..}/../cosmos-sft/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json}
+    # Defaults to the installed Cosmos LIBERO frame-wise rot6d statistics.
+    action_stats_path: ${oc.env:COSMOS3_EDGE_THIRD_ACTION_STATS,null}
 
 actor:
   micro_batch_size: 1

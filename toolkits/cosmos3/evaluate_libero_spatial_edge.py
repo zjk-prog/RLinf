@@ -68,12 +68,14 @@ def load_policy(
         cfg.camera_mode = camera_mode
         cfg.policy_seed = int(grpo.actor.seed)
         if pace:
-            # PACE SFT uses the native model manifest and stores quantile_rot
-            # normalization statistics with its dynamics training dataset.
+            from rlinf.data.datasets.cosmos3.lerobot_v3_writer import action_stats_file
+
             cfg.model_path = sft_model.model_path
             cfg.native_config_path = sft_model.get("native_config_path")
             cfg.image_size = sft_model.image_size
-            cfg.action_stats_path = saved.data.pace.action_stats_path
+            cfg.action_stats_path = str(
+                action_stats_file(saved.data.pace.action_stats_path)
+            )
             cfg.action_normalization = "quantile_rot"
         else:
             cfg.image_size = [256, 256]

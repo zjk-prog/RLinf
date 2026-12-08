@@ -22,6 +22,7 @@ produced by cosmos's own ``PackingDataLoader``.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import random
 from pathlib import Path
@@ -32,8 +33,6 @@ from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
 from rlinf.data.datasets.common.epoch import forward_set_epoch
 from rlinf.utils.logging import get_logger
-
-logger = get_logger()
 
 # Now the cosmos3 model just support libero in RLinf.
 _DATA_TYPE_TO_EXPERIMENT = {
@@ -54,6 +53,23 @@ def _detect_data_type(data_paths: str) -> str:
     return "libero_10"
 
 
+def _build_sdk_libero_dataset(**kwargs):
+    """Restore SDK-native openness before its packed SFT pipeline normalizes actions."""
+    from cosmos_framework.data.generator.action.datasets.action_sft_dataset import (
+        get_action_libero_sft_dataset,
+    )
+
+    from rlinf.data.datasets.cosmos3.lerobot_v3_writer import has_signed_gripper
+
+    dataset = get_action_libero_sft_dataset(**kwargs)
+    sft = dataset._dataset if kwargs.get("iterable_shuffle") else dataset
+    libero = sft._dataset
+    if has_signed_gripper(libero._info):
+        actions = libero._row_action
+        actions[:, -1] = (actions[:, -1] + 1) / 2
+    return dataset
+
+
 def build_cosmos3_sft_dataloader(
     cfg,
     data_paths,
@@ -63,14 +79,18 @@ def build_cosmos3_sft_dataloader(
     rank: int = 0,
 ):
     """Build the Cosmos3 action-policy or PACE forward-dynamics dataloader."""
+    logger = get_logger()
     if eval_dataset:
         raise NotImplementedError("Cosmos3 SFT eval dataloader is not supported yet.")
 
     if cfg.data.get("data_type") == "pace":
+        if data_paths is None:
+            data_paths = cfg.data.get("train_data_paths")
         p = cfg.data.pace.get("update_probability", 1.0)
         if p == 1:
             return _build_pace_dataloader(cfg, data_paths, world_size, rank)
-        wam, meta = _build_libero_wam_dataloader(cfg, world_size, rank)
+        wam_paths = cfg.data.pace.get("wam_data_paths") or data_paths
+        wam, meta = _build_pace_dataloader(cfg, wam_paths, world_size, rank, mode="wam")
         loaders = {"wam": wam}
         if p > 0:
             loaders["pace"], meta = _build_pace_dataloader(
@@ -114,6 +134,10 @@ def build_cosmos3_sft_dataloader(
         )
 
         dl_cfg = cosmos_data_cfg.dataloader_train
+        for stream in dl_cfg.dataloader.datasets.values():
+            stream.dataset._target_ = (
+                "rlinf.data.datasets.cosmos3.dataloader._build_sdk_libero_dataset"
+            )
         # Optional smoke/memory knob: shrink the packed batch (recipe default 128).
         if max_samples_per_batch is not None:
             dl_cfg.max_samples_per_batch = int(max_samples_per_batch)
@@ -223,75 +247,81 @@ def _build_window_loader(cfg, dataset, world_size: int, rank: int):
     )
 
 
-def _build_libero_wam_dataloader(cfg, world_size: int, rank: int):
-    from cosmos_framework.data.generator.action.datasets.libero_lerobot_dataset import (
-        LIBEROLeRobotDataset,
-    )
-
-    pace = cfg.data.pace
-    model = cfg.actor.model
-    height, width = model.image_size
-    if height != width:
-        raise ValueError("PACE LIBERO WAM requires square third-person frames")
-    paths = pace.wam_data_paths
-    paths = [paths] if isinstance(paths, str) else paths
-    dataset = ConcatDataset(
-        [
-            LIBEROLeRobotDataset(
-                root=str(Path(path).expanduser().resolve()),
-                fps=model.fps,
-                chunk_length=model.action_horizon,
-                mode="wam",
-                camera_mode=model.camera_mode,
-                image_size=height,
-                action_stats_path=pace.action_stats_path,
-                val_ratio=cfg.data.get("val_ratio", 0.01),
-                seed=cfg.data.get("seed", 0),
-            )
-            for path in paths
-        ]
-    )
-    loader = _build_window_loader(cfg, dataset, world_size, rank)
-    logger.info(
-        "LIBERO WAM dataloader: %d windows, %d batches per rank",
-        len(dataset),
-        len(loader),
-    )
-    return loader, {"num_samples": len(dataset)}
-
-
-def _build_pace_dataloader(cfg, data_paths, world_size: int, rank: int):
+def _build_pace_dataloader(
+    cfg, data_paths, world_size: int, rank: int, *, mode: str = "forward_dynamics"
+):
+    from rlinf.data.datasets.cosmos3.lerobot_v3_dataset import Cosmos3LeRobotV3Dataset
+    from rlinf.data.datasets.cosmos3.lerobot_v3_writer import action_stats_file
     from toolkits.cosmos3.pace_dataset import PaceWindows, action_stats_digest
 
-    paths = [data_paths] if isinstance(data_paths, str) else data_paths
+    paths = [data_paths] if isinstance(data_paths, (str, Path)) else data_paths
     shards = []
     for name in paths:
         path = Path(name).expanduser().resolve()
-        if (path / "pace.json").is_file():
+        if (path / "meta/info.json").is_file():
             shards.append(path)
-        elif (path / "collection.json").is_file():
-            shards.extend(sorted(path.glob("shard-*")))
+        elif path.is_dir() and (children := sorted(path.glob("shard-*"))):
+            shards.extend(children)
         else:
-            raise ValueError(f"Expected a PACE collection or shard at {path}")
+            raise ValueError(
+                f"Expected a LeRobot v3 dataset or PACE collection at {path}"
+            )
     if not shards or len(set(shards)) != len(shards):
-        raise ValueError("Expected at least one distinct PACE shard")
+        raise ValueError("Expected at least one distinct dataset shard")
 
+    canonical = [path for path in shards if (path / "meta/episodes").is_dir()]
+    legacy = [path for path in shards if path not in canonical]
     model = cfg.actor.model
     pace = cfg.data.pace
-    if pace.history < 0 or pace.stride <= 0:
-        raise ValueError("PACE history must be nonnegative and stride must be positive")
-    dataset = PaceWindows(
-        shards,
-        model.action_horizon,
-        pace.history,
-        tuple(model.image_size),
-        model.fps,
-        pace.stride,
-        action_stats_digest(pace.action_stats_path),
-    )
+    datasets = []
+    if canonical:
+        for path in canonical:
+            manifest = path / "pace.json"
+            if manifest.is_file():
+                recorded = json.loads(manifest.read_text())["action_stats_sha256"]
+                if recorded != action_stats_digest(
+                    action_stats_file(pace.get("action_stats_path"))
+                ):
+                    raise ValueError(f"Incompatible PACE action statistics in {path}")
+        datasets.append(
+            Cosmos3LeRobotV3Dataset(
+                canonical,
+                mode=mode,
+                horizon=model.action_horizon,
+                history=pace.history,
+                stride=pace.stride,
+                image_size=tuple(model.image_size),
+                camera_mode=model.get("camera_mode", "image"),
+                fps=model.fps if mode == "forward_dynamics" else None,
+                split=cfg.data.get("split", "train"),
+                val_ratio=cfg.data.get("val_ratio", 0),
+                seed=cfg.data.get("seed", 0),
+                action_stats_path=pace.get("action_stats_path"),
+            )
+        )
+    if legacy:
+        if mode == "wam" or not all((path / "pace.json").is_file() for path in legacy):
+            raise ValueError(f"Expected LeRobot v3 for {mode}, got {legacy}")
+        if pace.history < 0 or pace.stride <= 0:
+            raise ValueError(
+                "PACE history must be nonnegative and stride must be positive"
+            )
+        datasets.append(
+            PaceWindows(
+                legacy,
+                model.action_horizon,
+                pace.history,
+                tuple(model.image_size),
+                model.fps,
+                pace.stride,
+                action_stats_digest(action_stats_file(pace.get("action_stats_path"))),
+            )
+        )
+    dataset = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
     loader = _build_window_loader(cfg, dataset, world_size, rank)
-    logger.info(
-        "PACE SFT dataloader: %d windows, %d shards, %d batches per rank",
+    get_logger().info(
+        "Cosmos3 %s: %d windows, %d shards, %d batches per rank",
+        mode,
         len(dataset),
         len(shards),
         len(loader),

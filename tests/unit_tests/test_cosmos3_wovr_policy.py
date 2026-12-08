@@ -1543,3 +1543,63 @@ def test_loader_rejects_missing_requested_action_projection(
         Cosmos3WoVRPolicy.from_pretrained(
             {"model_path": str(tmp_path), "train_action_output_projection": True}
         )
+
+
+def test_joint_sft_packs_both_objectives_from_one_v3_dataset(tmp_path):
+    from omegaconf import OmegaConf
+
+    pytest.importorskip("cosmos_framework")
+    pytest.importorskip("lerobot.datasets.video_utils")
+    from rlinf.data.datasets.cosmos3 import build_cosmos3_sft_dataloader
+    from rlinf.data.datasets.cosmos3.lerobot_v3_writer import Cosmos3LeRobotV3Writer
+
+    root = tmp_path / "demo"
+    rgb = np.broadcast_to(
+        np.arange(10, dtype=np.uint8)[:, None, None, None] * 20, (10, 16, 16, 3)
+    )
+    actions = np.random.default_rng(0).uniform(0, 1, (10, 7)).astype(np.float32)
+    writer = Cosmos3LeRobotV3Writer(root)
+    writer.add_episode("move the bowl", actions, rgb)
+    writer.finish()
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "seed": 1140,
+                "micro_batch_size": 2,
+                "model": {"action_horizon": 4, "fps": 20, "image_size": [16, 16]},
+            },
+            "data": {
+                "train_data_paths": str(root),
+                "data_type": "pace",
+                "pace": {"history": 4, "stride": 1, "update_probability": 0.5},
+            },
+        }
+    )
+    loader, _ = build_cosmos3_sft_dataloader(cfg, cfg.data.train_data_paths)
+    omni = PackedOmni()
+    omni.tokenize_text = lambda caption: [torch.tensor(list(caption.encode()))]
+    policy = Cosmos3WoVRPolicy(omni, num_action_chunks=4, camera_mode="image")
+    modes = set()
+    for step in range(5):
+        loader.set_step(step)
+        samples = next(loader)
+        batch = policy.prepare_sft_batch(samples)
+        mode = "wam" if loader.mode == "wam" else "forward_dynamics"
+        assert batch["mode"] == [mode] * 2
+        modes.add(mode)
+        for i, sample in enumerate(samples):
+            video, action = batch["video"][i][0], batch["action"][i][0]
+            context = 1 if mode == "wam" else 5
+            assert video.shape == (3, context + 4, 16, 16)
+            assert action.shape == (context + 3, 12)
+            future = (
+                sample["video"][:, 1:].permute(1, 2, 3, 0)
+                if mode == "wam"
+                else sample["future"]
+            )
+            np.testing.assert_array_equal(video[:, -4:].permute(1, 2, 3, 0), future)
+            torch.testing.assert_close(
+                action[-4:, :10], sample["action" if mode == "wam" else "actions"]
+            )
+            assert batch["text_token_ids"][i][0].numel() > 0
+    assert modes == {"forward_dynamics", "wam"}

@@ -117,6 +117,8 @@ class NativeSimulator:
 
 
 def comparison_config(args):
+    from rlinf.data.datasets.cosmos3.lerobot_v3_writer import action_stats_file
+
     saved_path = training_config(args.checkpoint, args.training_config)
     saved = OmegaConf.load(saved_path)
     source = saved.actor.model
@@ -131,7 +133,7 @@ def comparison_config(args):
     model.fps = source.fps
     model.action_horizon = source.action_horizon
     model.num_action_chunks = source.action_horizon
-    model.action_stats_path = saved.data.pace.action_stats_path
+    model.action_stats_path = str(action_stats_file(saved.data.pace.action_stats_path))
     model.action_normalization = "quantile_rot"
     model.policy_seed = args.seed
     model.sft_weights_path = str(

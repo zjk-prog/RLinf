@@ -28,8 +28,6 @@ from rlinf.workers.env.env_worker import EnvWorker
 from toolkits.cosmos3.pace_dataset import (
     ACTION_REPRESENTATION,
     action_stats_digest,
-    create_dataset,
-    save_episode,
 )
 
 
@@ -126,6 +124,7 @@ class PaceStage:
         self.expected = sum(
             len(self.batch(epoch)) for epoch in range(cfg.env.eval.rollout_epoch)
         )
+        self.action_stats_path = cfg.env.eval.action_stats_path
         self.dataset = None
         self.episodes = []
         self.active = {}
@@ -218,23 +217,26 @@ class PaceStage:
         )
 
     def _save(self, slot: int, trajectory: _Trajectory, success: bool) -> None:
+        from rlinf.data.datasets.cosmos3.lerobot_v3_writer import Cosmos3LeRobotV3Writer
+
         if self.dataset is None:
-            self.dataset = create_dataset(
-                self.root, self.model.fps, tuple(self.model.image_size)
+            self.dataset = Cosmos3LeRobotV3Writer(
+                self.root, fps=self.model.fps, action_stats_path=self.action_stats_path
             )
-        episode = self.dataset.meta.total_episodes
+        episode = len(self.episodes)
         task, seed, trial = self.batch_trials[slot]
-        save_episode(
-            self.dataset,
+        controls = np.stack(trajectory.controls)
+        controls[:, -1] *= -1  # LIBERO commands use -1 for open; v3 uses +1.
+        parquet = self.dataset.add_episode(
             trajectory.task,
-            trajectory.frames,
-            trajectory.actions,
-            trajectory.controls,
+            controls,
+            np.stack(trajectory.frames),
+            cosmos_actions=np.stack(trajectory.actions),
         )
         self.episodes.append(
             {
                 "episode_index": episode,
-                "parquet": self.dataset.meta.get_data_file_path(episode).as_posix(),
+                "parquet": parquet.relative_to(self.root).as_posix(),
                 "task": trajectory.task,
                 "task_id": task,
                 "trial": trial,
@@ -250,6 +252,7 @@ class PaceStage:
                 f"Expected {self.expected} PACE episodes at {self.root}, got {len(self.episodes)}"
             )
         if self.episodes:
+            self.dataset.finish()
             (self.root / "pace.json").write_text(
                 json.dumps({**self.metadata, "episodes": self.episodes}, indent=2)
                 + "\n"

@@ -34,55 +34,6 @@ def action_stats_digest(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def create_dataset(root: Path, fps: int, image_size: tuple[int, int]):
-    """Create a local LeRobot dataset with native and executed action channels."""
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-    return LeRobotDataset.create(
-        repo_id=f"pace/{root.name}",
-        fps=fps,
-        root=root,
-        robot_type="libero_panda",
-        use_videos=False,
-        features={
-            IMAGE: {
-                "dtype": "image",
-                "shape": (*image_size, 3),
-                "names": ["height", "width", "channels"],
-            },
-            "action": {"dtype": "float32", "shape": (10,), "names": ["action"]},
-            "control": {"dtype": "float32", "shape": (7,), "names": ["control"]},
-            "action_valid": {"dtype": "bool", "shape": (1,), "names": ["valid"]},
-        },
-    )
-
-
-def save_episode(dataset, task: str, images, actions, controls) -> None:
-    """Store obs[t] with action[t], plus the final observation with no action."""
-    if not task.strip() or not len(actions) or len(images) != len(actions) + 1:
-        raise ValueError("Expected one final observation after valid LIBERO actions")
-    native = np.asarray(actions, dtype=np.float32)
-    executed = np.asarray(controls, dtype=np.float32)
-    if (
-        native.shape != (len(actions), 10)
-        or executed.shape != (len(actions), 7)
-        or not (np.isfinite(native).all() and np.isfinite(executed).all())
-    ):
-        raise ValueError("Expected aligned finite native 10D and executed 7D actions")
-    for step, image in enumerate(images):
-        valid = step < len(native)
-        dataset.add_frame(
-            {
-                IMAGE: image,
-                "action": native[step] if valid else np.zeros(10, dtype=np.float32),
-                "control": executed[step] if valid else np.zeros(7, dtype=np.float32),
-                "action_valid": np.array([valid], dtype=bool),
-            },
-            task=task,
-        )
-    dataset.save_episode()
-
-
 class PaceWindows(Dataset):
     """Read full, episode-local forward-dynamics windows from PACE shards."""
 
