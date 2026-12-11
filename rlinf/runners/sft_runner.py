@@ -14,6 +14,9 @@
 
 import logging
 import os
+import tempfile
+import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
 from omegaconf.dictconfig import DictConfig
@@ -26,6 +29,7 @@ from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import EarlyStopController, check_progress
 
 if TYPE_CHECKING:
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
     from rlinf.workers.reward.reward_worker import FSDPRewardWorker
     from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 
@@ -38,9 +42,11 @@ class SFTRunner:
         cfg: DictConfig,
         actor: Union["FSDPSftWorker", "FSDPRewardWorker"],
         run_timer: Optional[ScopedTimer] = None,
+        embodied_eval: Optional["EmbodiedEvalRunner"] = None,
     ) -> None:
         self.cfg = cfg
         self.actor = actor
+        self.embodied_eval = embodied_eval
 
         # this timer checks if we should stop training
         self.run_timer = run_timer
@@ -62,6 +68,8 @@ class SFTRunner:
 
     def init_workers(self) -> None:
         # create worker in order to decrease the maximum memory usage
+        if self.embodied_eval is not None:
+            self.embodied_eval.init_workers()
         self.actor.init_worker().wait()
 
         resume_dir = self.cfg.runner.get("resume_dir", None)
@@ -103,13 +111,18 @@ class SFTRunner:
                     run_time_exceeded=False,
                 )
 
-                if save_model:
-                    self._save_checkpoint()
+                checkpoint = self._save_checkpoint() if save_model else None
 
                 should_stop = False
                 if eval_model:
-                    eval_handle: Handle = self.actor.run_eval()
-                    eval_metrics = eval_handle.wait()
+                    if self.embodied_eval is not None:
+                        started = time.monotonic()
+                        eval_metrics = [self._evaluate_policy(checkpoint)]
+                        eval_seconds = time.monotonic() - started
+                    else:
+                        eval_handle: Handle = self.actor.run_eval()
+                        eval_metrics = eval_handle.wait()
+                        eval_seconds = eval_handle.consume_duration()
 
                     if self.early_stop is not None:
                         should_stop, best_val_acc_improved = self.early_stop.update(
@@ -121,7 +134,7 @@ class SFTRunner:
             time_metrics = self.timer.consume_durations()
             time_metrics["training"] = actor_handle.consume_duration()
             if eval_model:
-                time_metrics["evaluate"] = eval_handle.consume_duration()
+                time_metrics["evaluate"] = eval_seconds
             time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
             merged_actor_metrics = {}
             # get the merged actor metrics from all ranks
@@ -141,7 +154,9 @@ class SFTRunner:
             if eval_model:
                 evaluate_metrics = {f"eval/{k}": v for k, v in eval_metrics[0].items()}
                 logging_metrics.update(evaluate_metrics)
-                self.metric_logger.log(evaluate_metrics, _step)
+                self.metric_logger.log(
+                    evaluate_metrics, self.global_step if self.embodied_eval else _step
+                )
 
             global_pbar.set_postfix(logging_metrics, refresh=False)
             global_pbar.update(1)
@@ -153,6 +168,20 @@ class SFTRunner:
                 f"Early stopping triggered! Best val_acc: {self.early_stop.best_val_acc:.4f}"
             )
         self.metric_logger.finish()
+
+    def _evaluate_policy(self, checkpoint: Path | None) -> dict:
+        """Evaluate the current actor, including steps without a saved checkpoint."""
+        with tempfile.TemporaryDirectory(
+            dir=self.cfg.runner.logger.log_path
+        ) as scratch:
+            weights = (
+                checkpoint / "model_state_dict/full_weights.pt" if checkpoint else None
+            )
+            if weights is None or not weights.is_file():
+                weights = Path(scratch) / "full_weights.pt"
+                self.actor.export_eval_weights(str(weights)).wait()
+            self.embodied_eval.rollout.load_eval_weights(str(weights)).wait()
+        return self.embodied_eval.evaluate()
 
     def run_eval(self) -> None:
         with self.timer("evaluate"):
@@ -177,7 +206,7 @@ class SFTRunner:
         logger.info(f"Eval metrics: {evaluate_metrics}")
         self.metric_logger.finish()
 
-    def _save_checkpoint(self, is_best: bool = False) -> None:
+    def _save_checkpoint(self, is_best: bool = False) -> Path:
         checkpoint_root = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
@@ -196,6 +225,8 @@ class SFTRunner:
             logger.info(
                 f"Saved best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
             )
+
+        return Path(actor_save_path)
 
     def set_max_steps(self) -> None:
         self.num_steps_per_epoch = self.actor.get_max_steps_per_epoch().wait()[0]

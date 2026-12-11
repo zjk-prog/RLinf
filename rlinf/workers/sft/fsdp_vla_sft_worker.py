@@ -137,6 +137,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     step_metrics[key] = value
         return loss, step_metrics
 
+    def export_eval_weights(self, path: str) -> None:
+        """Gather an inference snapshot when evaluation falls between checkpoints."""
+        state = self.get_model_state_dict(cpu_offload=True, full_state_dict=True)
+        if self._rank == 0:
+            torch.save(state, path)
+
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         super().save_checkpoint(save_path, step)
 

@@ -120,6 +120,31 @@ On eight H800s, the collection recipe runs 384 LIBERO environments across RLinf 
 
 The SFT recipe uses all visible GPUs and defaults to a global batch of eight. Set `cluster.component_placement.actor` to select cards. The global batch must be divisible by the per-GPU microbatch times the number of actor ranks. Each checkpoint includes the training state and an export under `actor/model_state_dict/full_weights.pt`.
 
+For offline joint SFT from the official Edge release, put the local model in
+`Cosmos3-Edge/` and the converted demonstrations in
+`datasets/LIBERO_LeRobot_v3/libero_spatial/` alongside the repository. Activate
+the environment and run the foreground job from the repository root:
+
+```bash
+source .venv/bin/activate
+bash examples/sft/run_vla_sft.sh libero_spatial_sft_cosmos3_edge
+```
+
+The Edge recipe loads the bundled transformer, processor and Wan VAE from
+`actor.model.model_path`. It defaults to `actor.model.sft_weights_path: null`
+and uses 70% of optimizer steps for dynamics and 30% for WAM in expectation.
+On four GPUs it trains with 16 samples per GPU and a global batch of 64.
+The SFT runner trains for 10,000 optimizer steps. Every 1,000 steps it saves a
+checkpoint and evaluates WAM task success in LIBERO physics using `env.eval`
+and `rollout` from the same YAML. Across four GPUs, 64 parallel environments cover the 500 official
+Spatial resets in eight rounds, with a 240-step limit per episode. Evaluation
+metrics go to the training logger. Video recording is disabled by default.
+To start a new run
+from an RLinf SFT export, keep the same base directory and set
+`actor.model.sft_weights_path` to the export's `actor/model_state_dict/full_weights.pt`.
+To resume the same optimizer and step, set `runner.resume_dir` to its
+`checkpoints/global_step_N` directory.
+
 Set `data.pace.update_probability` to sample the training objective once per optimizer step. It defaults to 1 for PACE forward dynamics. For example, `data.pace.update_probability=0.7` selects PACE with probability 0.7 and LIBERO WAM with probability 0.3. All ranks and accumulation microbatches use the selected objective. For joint training on LeRobot v3, set `data.train_data_paths` to a suite directory or list of suites. Both objectives use those episodes. When training forward dynamics on legacy PACE shards, set `data.pace.wam_data_paths` to the separate LIBERO v3 demonstrations. A probability of 0 uses LIBERO WAM only. With `p < 1`, the `train/pace_update` metric is 1 on a PACE step and 0 on a WAM step.
 
 Convert official 20 FPS LIBERO demos with `python -m toolkits.cosmos3.convert_libero_hdf5_to_lerobot_v3 --input-dir <hdf5-dir> --output-dir <new-v3-root>`. Each episode stores upright RGB video, 7D `action` (translation, axis-angle, signed gripper in [−1, 1], with +1 open and −1 closed), and 10D `cosmos_action` (translation, the first two rotation-matrix columns, gripper, normalized with the bundled LIBERO `global_raw` quantiles). The last 7D channel is named `gripper_open_signed` in the v3 feature metadata. The Cosmos3 loaders in RLinf preserve its scale. Older LIBERO v3 roots without that field name use [0, 1] openness. The reader uses `cosmos_action` when present and derives it from `action` otherwise. The last image is available as a prediction target and has `action_valid=False`.

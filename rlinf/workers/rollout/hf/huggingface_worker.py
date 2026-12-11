@@ -1008,6 +1008,11 @@ class MultiStepRolloutWorker(Worker):
             if self.enable_offload:
                 self.offload_model()
 
+    def load_eval_weights(self, path: str) -> None:
+        """Refresh the rollout policy from a full SFT state dict."""
+        state = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+        self.hf_model.load_state_dict(state, strict=True)
+
     def offload_model(self):
         if self.enable_cuda_graph:
             self.hf_model.release_cuda_graph()

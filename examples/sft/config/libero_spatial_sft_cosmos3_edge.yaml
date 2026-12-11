@@ -1,0 +1,135 @@
+defaults:
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - env/libero_spatial@env.eval
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: all
+    env,rollout: all
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: libero_spatial_sft_cosmos3_edge
+    logger_backends: [tensorboard]
+  max_epochs: -1
+  max_steps: 10000
+  save_interval: 1000
+  val_check_interval: 1000
+  log_interval: 50
+  resume_dir: null
+
+data:
+  data_type: pace
+  train_data_paths: /mnt/public2/zjk/wam-rl/datasets/LIBERO_LeRobot_v3/libero_spatial
+  split: train
+  val_ratio: 0.01
+  seed: 0
+  num_workers: 0
+  pace:
+    action_stats_path: /mnt/public2/zjk/wam-rl/RLinf-hongzhi/.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+    wam_data_paths: null
+    update_probability: 0.7  # WM optimizer steps; remaining steps train WAM.
+    history: 4
+    stride: 4
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  seed: 1140
+  micro_batch_size: 16
+  global_batch_size: 64
+  model:
+    model_type: cosmos3
+    model_path: /mnt/public2/zjk/wam-rl/Cosmos3-Edge
+    sft_weights_path: null
+    precision: bf16
+    is_lora: false
+    ema_enabled: false
+    camera_mode: image
+    action_view_point: third_person_view
+    image_size: [256, 256]
+    fps: 20
+    action_horizon: 16
+    train_dit_backbone: true
+    train_time_embedder: false
+    keys_to_select: [vae2llm, llm2vae]
+  optim:
+    lr: 1.0e-5
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    adam_eps: 1.0e-8
+    weight_decay: 0.01
+    clip_grad: 1.0
+    use_fp32_master_params: true
+    lr_scheduler: constant
+    lr_warmup_steps: 0
+    total_training_steps: null
+  fsdp_config:
+    sharding_strategy: no_shard
+    use_orig_params: true
+    reshard_after_forward: false
+    limit_all_gathers: false
+    backward_prefetch: pre
+    save_full_model_weights: true
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: bf16
+      cast_forward_inputs: false
+      cast_root_forward_inputs: false
+
+env:
+  group_name: EnvGroup
+  # Evaluate the WAM policy in LIBERO physics.
+  eval:
+    total_num_envs: 64
+    # Cover 500 ordered Spatial resets. LIBERO excludes exhausted slots.
+    rollout_epoch: 8
+    max_episode_steps: 240
+    max_steps_per_rollout_epoch: ${.max_episode_steps}
+    auto_reset: true
+    ignore_terminations: true
+    is_eval: true
+    use_ordered_reset_state_ids: true
+    action_normalization: quantile_rot
+    action_stats_path: ${data.pace.action_stats_path}
+    video_cfg:
+      save_video: false
+      video_base_dir: ${runner.logger.log_path}/video/eval
+
+rollout:
+  group_name: RolloutGroup
+  generation_backend: huggingface
+  enable_offload: true
+  pipeline_stage_num: 1
+  model:
+    model_type: cosmos3
+    model_path: ${actor.model.model_path}
+    precision: ${actor.model.precision}
+    is_lora: false
+    wovr:
+      enabled: true
+      lora_enabled: false
+    camera_mode: ${actor.model.camera_mode}
+    action_view_point: ${actor.model.action_view_point}
+    image_size: ${actor.model.image_size}
+    action_horizon: ${actor.model.action_horizon}
+    num_action_chunks: 16
+    action_dim: 10
+    raw_action_dim: 10
+    fps: ${actor.model.fps}
+    num_inference_steps: 4
+    eval_flow_ode: true
+    rollout_batch_size: 16  # 64 environments across four rollout workers.
+    guidance_scale: 1.0
+    shift: 1

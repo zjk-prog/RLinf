@@ -49,7 +49,6 @@ class EmbodiedEvalRunner:
         self.run_timer = run_timer
 
         self.timer = ScopedTimer(reduction="max", sync_cuda=False)
-        self.metric_logger = MetricLogger(cfg)
 
         self.logger = get_logger()
 
@@ -91,6 +90,7 @@ class EmbodiedEvalRunner:
         return eval_metrics
 
     def run(self):
+        self.metric_logger = MetricLogger(self.cfg)
         start_time = time.time()
         eval_metrics = self.evaluate()
         eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}

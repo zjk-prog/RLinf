@@ -17,6 +17,7 @@
 import base64
 import io
 import json
+from pathlib import Path
 
 import pytest
 
@@ -100,6 +101,41 @@ def test_load_observation_selects_frame_identifier_and_task_mapping(lerobot_data
 def test_load_observation_rejects_missing_frame(lerobot_dataset):
     with pytest.raises(ValueError, match="Expected one row.*found 0"):
         load_lerobot_observation(lerobot_dataset, 1261, 0)
+
+
+def test_spatial_sft_selects_native_embodied_evaluation():
+    from hydra import compose, initialize_config_dir
+
+    repo = Path(__file__).resolve().parents[2]
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "examples/sft/config")
+    ):
+        sft = compose(config_name="libero_spatial_sft_cosmos3_edge")
+    assert sft.cluster.component_placement.actor == "all"
+    assert sft.cluster.component_placement["env,rollout"] == "all"
+    assert sft.runner.val_check_interval == sft.runner.save_interval == 1000
+    assert sft.runner.max_steps == 10000 and sft.runner.max_epochs == -1
+    assert sft.rollout.model.eval_flow_ode and sft.rollout.enable_offload
+    assert Path(sft.actor.model.model_path).is_absolute()
+    assert sft.actor.model.model_path == sft.rollout.model.model_path
+    assert sft.data.pace.action_stats_path == sft.env.eval.action_stats_path
+    env = sft.env.eval
+    assert (env.env_type, env.task_suite_name) == ("libero", "libero_spatial")
+    assert env.is_eval and env.auto_reset and env.use_ordered_reset_state_ids
+    assert env.total_num_envs == 64
+    assert env.total_num_envs // 4 == sft.rollout.model.rollout_batch_size
+    assert env.max_steps_per_rollout_epoch == env.max_episode_steps == 240
+    assert env.rollout_epoch == (500 + env.total_num_envs - 1) // env.total_num_envs
+    assert (
+        sft.actor.model.action_view_point
+        == sft.rollout.model.action_view_point
+        == "third_person_view"
+    )
+    assert list(sft.rollout.model.image_size) == [
+        env.init_params.camera_heights,
+        env.init_params.camera_widths,
+    ]
+    assert sft.actor.model.action_horizon == sft.rollout.model.num_action_chunks == 16
 
 
 def test_batch_sft_eval_discovers_checkpoints_and_counts_each_task(tmp_path):

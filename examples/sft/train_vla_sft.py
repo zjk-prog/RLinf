@@ -17,7 +17,7 @@ import logging
 
 import hydra
 import torch.multiprocessing as mp
-from omegaconf.omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 
 from rlinf.config import validate_cfg
 from rlinf.runners.sft_runner import SFTRunner
@@ -49,9 +49,37 @@ def main(cfg) -> None:
     else:
         raise ValueError(f"{cfg.actor.training_backend} backend is not supported yet")
 
+    embodied_eval = None
+    if (
+        cfg.runner.val_check_interval > 0
+        and OmegaConf.select(cfg, "env.eval") is not None
+    ):
+        from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+        from rlinf.workers.env.env_worker import EnvWorker
+        from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+        eval_cfg = cfg.copy()
+        with open_dict(eval_cfg.runner):
+            eval_cfg.runner.task_type = "embodied_eval"
+            eval_cfg.runner.only_eval = True
+            eval_cfg.runner.resume_dir = None
+        eval_cfg = validate_cfg(eval_cfg)
+        rollout = MultiStepRolloutWorker.create_group(eval_cfg).launch(
+            cluster,
+            name=cfg.rollout.group_name,
+            placement_strategy=component_placement.get_strategy("rollout"),
+        )
+        env = EnvWorker.create_group(eval_cfg).launch(
+            cluster,
+            name=cfg.env.group_name,
+            placement_strategy=component_placement.get_strategy("env"),
+        )
+        embodied_eval = EmbodiedEvalRunner(eval_cfg, rollout, env)
+
     runner = SFTRunner(
         cfg=cfg,
         actor=actor_group,
+        embodied_eval=embodied_eval,
     )
 
     runner.init_workers()
