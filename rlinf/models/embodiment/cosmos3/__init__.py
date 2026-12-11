@@ -272,11 +272,10 @@ def build_pace_sft_model(cfg: DictConfig, *, train_wam: bool = False) -> Cosmos3
 
     if (
         cfg.camera_mode != "image"
-        or not cfg.sft_weights_path
         or cfg.get("is_lora", False)
         or cfg.get("wovr", {}).get("lora_enabled", False)
     ):
-        raise ValueError("PACE SFT requires a single-view full Edge SFT checkpoint")
+        raise ValueError("PACE SFT requires camera_mode=image and LoRA disabled")
     if train_wam:
         cfg = cfg.copy()
         with open_dict(cfg):

@@ -1734,3 +1734,66 @@ def test_generate_dynamics_batch_matches_serial_and_chunks_decode(native_sdk, im
             history_actions=histories,
             decode_batch_size=0,
         )
+
+
+def test_official_edge_config_and_frozen_vae(tmp_path):
+    pytest.importorskip("cosmos_framework")
+    from safetensors.torch import save_file
+
+    from rlinf.models.embodiment.cosmos3.edge_checkpoint import (
+        load_edge_vae,
+        official_edge_config,
+    )
+
+    transformer = tmp_path / "transformer"
+    transformer.mkdir()
+    (transformer / "config.json").write_text(
+        json.dumps({"backbone_type": "cosmos3_edge_nemotron_dense"})
+    )
+    with pytest.raises(FileNotFoundError, match="bundled Edge VAE"):
+        official_edge_config(tmp_path)
+    vae_file = tmp_path / "vae/diffusion_pytorch_model.safetensors"
+    vae_file.parent.mkdir()
+    native = nn.Module()
+    native.conv1 = nn.Linear(2, 1)
+    exported = {
+        "quant_conv.weight": torch.tensor([[2.0, 3.0]]),
+        "quant_conv.bias": torch.tensor([4.0]),
+    }
+    save_file(exported, vae_file)
+    config = official_edge_config(tmp_path).model["config"]
+    assert config["vlm_config"]["tokenizer"]["tokenizer_type"] == str(tmp_path)
+    assert config["tokenizer"]["vae_path"] is None
+    assert config["action_gen"] and config["max_action_dim"] >= 10
+    load_edge_vae(native, tmp_path)
+    torch.testing.assert_close(native.conv1.weight, exported["quant_conv.weight"])
+    torch.testing.assert_close(native.conv1.bias, exported["quant_conv.bias"])
+    del exported["quant_conv.bias"]
+    save_file(exported, vae_file)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        load_edge_vae(native, tmp_path)
+
+
+def test_official_wan_vae_parameter_layout():
+    pytest.importorskip("cosmos_framework")
+    from cosmos_framework.model.generator.tokenizers.wan2pt2_vae_4x16x16 import WanVAE_
+    from diffusers import AutoencoderKLWan
+
+    from rlinf.models.embodiment.cosmos3.edge_checkpoint import _native_vae_key
+
+    with torch.device("meta"):
+        native = WanVAE_()
+        public = AutoencoderKLWan(
+            base_dim=160,
+            decoder_base_dim=256,
+            z_dim=48,
+            in_channels=12,
+            out_channels=12,
+            patch_size=2,
+            is_residual=True,
+            temperal_downsample=[False, True, True],
+        )
+    public_state = public.state_dict()
+    mapped = {_native_vae_key(k): v.shape for k, v in public_state.items()}
+    assert len(mapped) == len(public_state)
+    assert mapped == {k: v.shape for k, v in native.state_dict().items()}

@@ -400,8 +400,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         """Load native exported Cosmos weights without resetting action heads.
 
         ``model_path`` is a local native/HF or diffusers checkpoint directory.
-        It must include Cosmos's native ``config.json``; ``native_config_path``
-        can point at that file separately for diffusers-only weight exports.
+        Official Edge uses the SDK's bundled architecture. ``native_config_path``
+        can supply a separate native config for other Diffusers exports.
         ``sft_weights_path`` can supply RLinf's online SFT network tensors from
         ``full_weights.pt`` before any trainable LoRA layers are attached.
         ``train_dit_backbone`` enables the diffusion expert by default.
@@ -429,7 +429,14 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         if (checkpoint / "hf_quant_config.json").exists():
             raise ValueError("Cosmos WoVR requires unquantized trainable weights")
         config = Cosmos3OmniConfig.from_json_file(str(config_path))
-        if not config.model:
+        official_edge = not config.model and not model_cfg.get("native_config_path")
+        if official_edge:
+            from rlinf.models.embodiment.cosmos3.edge_checkpoint import (
+                official_edge_config,
+            )
+
+            config = official_edge_config(checkpoint)
+        elif not config.model:
             raise ValueError(f"Expected a native Cosmos model config in {config_path}")
         requested_device = model_cfg.get("device")
         device = (
@@ -457,6 +464,10 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 compile_config=CompileConfig(enabled=False, use_cuda_graphs=False),
             )
         omni = loaded.model
+        if official_edge:
+            from rlinf.models.embodiment.cosmos3.edge_checkpoint import load_edge_vae
+
+            load_edge_vae(omni.tokenizer_vision_gen.model.model, checkpoint)
         from rlinf.models.embodiment.cosmos3 import (
             _promote_scalar_params_to_1d,
             load_online_sft_weights,
