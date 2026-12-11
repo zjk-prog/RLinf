@@ -57,10 +57,15 @@ class PixelOmni(TinyOmni):
 
     def generate_samples_from_batch(self, batch, **kwargs):
         self.batches.append(batch)
-        video = batch["video"][0][0].float() / 127.5 - 1
-        for index, action in enumerate(batch["action"][0][0]):
-            video[:, index + 1] = action[0] / 127.5 - 1
-        return {"vision": [video]}
+        videos = []
+        for [raw_video], [row_actions] in zip(
+            batch["video"], batch["action"], strict=True
+        ):
+            video = raw_video.float() / 127.5 - 1
+            for index, action in enumerate(row_actions):
+                video[:, index + 1] = action[0] / 127.5 - 1
+            videos.append(video)
+        return {"vision": videos}
 
 
 class ProbabilityOmni(PixelOmni):
@@ -689,3 +694,66 @@ def test_backend_rejects_incompatible_config(config, simulator, field, value, ma
     config[field] = value
     with pytest.raises(ValueError, match=match):
         make_env(config, simulator)
+
+
+def test_batched_cosmos_backend_matches_serial_and_handles_partial_tail(
+    config, native_sdk
+):
+    config.total_num_envs = 3
+    config.group_size = 1
+    config.use_fixed_reset_state_ids = False
+    config.condition_frame_length = 5
+    config.num_frames = 9
+    config.dataset.keyframes = [
+        {"episode_index": 1, "frame_index": 0},
+        {"episode_index": 1, "frame_index": 24, "history_length": 4},
+    ]
+
+    serial_omni = PixelOmni()
+    batched_omni = PixelOmni()
+    batched_omni.decode_batch_sizes = []
+    serial_sim = Cosmos3WoVRPolicy(
+        serial_omni,
+        num_action_chunks=4,
+        num_inference_steps=3,
+        rollout_batch_size=1,
+        for_simulation=True,
+    )
+    batched_sim = Cosmos3WoVRPolicy(
+        batched_omni,
+        num_action_chunks=4,
+        num_inference_steps=3,
+        rollout_batch_size=2,
+        decode_batch_size=1,
+        for_simulation=True,
+    )
+    serial_sim.temporal_factor = batched_sim.temporal_factor = 4
+
+    serial_env = make_env(
+        OmegaConf.create(OmegaConf.to_container(config)), serial_sim, num_envs=3
+    )
+    batched_env = make_env(
+        OmegaConf.create(OmegaConf.to_container(config)), batched_sim, num_envs=3
+    )
+    serial_obs, _ = serial_env.reset(episode_indices=[0, 1, 0])
+    batched_obs, _ = batched_env.reset(episode_indices=[0, 1, 0])
+    np.testing.assert_array_equal(batched_obs["main_images"], serial_obs["main_images"])
+
+    step_actions = [
+        actions([[15, 25, 35, 45], [55, 65, 75, 85], [95, 105, 115, 125]]),
+        actions([[20, 30, 40, 50], [60, 70, 80, 90], [100, 110, 120, 130]]),
+    ]
+    for act in step_actions:
+        s_obs, s_rew, s_term, _, _ = serial_env.chunk_step(act)
+        b_obs, b_rew, b_term, _, _ = batched_env.chunk_step(act)
+        assert len(b_obs) == len(s_obs)
+        for b_frame, s_frame in zip(b_obs, s_obs, strict=True):
+            np.testing.assert_array_equal(
+                b_frame["main_images"], s_frame["main_images"]
+            )
+        torch.testing.assert_close(b_rew, s_rew)
+        torch.testing.assert_close(b_term, s_term)
+
+    assert [len(b["video"]) for b in serial_omni.batches] == [1, 1, 1, 1, 1, 1]
+    assert [len(b["video"]) for b in batched_omni.batches] == [2, 1, 2, 1]
+    assert batched_omni.decode_batch_sizes == [1, 1, 1, 1, 1, 1]

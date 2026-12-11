@@ -218,3 +218,21 @@ def test_native_libero_rollout_starts_from_the_full_actor(wovr_recipe, override)
     )
     assert cfg.weight_syncer.patch.init_sync.enabled
     assert cfg.weight_syncer.patch.init_sync.prefixes is None
+
+
+def test_cosmos_simulator_batch_knobs_override_policy_independently(wovr_recipe):
+    default_cfg = validate_cfg(wovr_recipe("actor.model.rollout_batch_size=4"))
+    assert default_cfg.actor.model.rollout_batch_size == 4
+    assert default_cfg.env.train.model_cfg.rollout_batch_size == 4
+    assert default_cfg.env.train.model_cfg.get("decode_batch_size") is None
+
+    overridden = validate_cfg(
+        wovr_recipe(
+            "actor.model.rollout_batch_size=4",
+            "cosmos.simulator.rollout_batch_size=8",
+            "cosmos.simulator.decode_batch_size=2",
+        )
+    )
+    assert overridden.actor.model.rollout_batch_size == 4
+    assert overridden.env.train.model_cfg.rollout_batch_size == 8
+    assert overridden.env.train.model_cfg.decode_batch_size == 2

@@ -128,13 +128,20 @@ class TinyOmni(nn.Module):
 
     def generate_samples_from_batch(self, batch, **kwargs):
         self.batches.append(batch)
-        assert batch["mode"] == ["forward_dynamics"]
+        batch_size = len(batch["video"])
+        assert batch["mode"] == ["forward_dynamics"] * batch_size
         assert isinstance(kwargs["shift"], float)
-        video = batch["video"][0][0].float() / 127.5 - 1
-        video = video + batch["action"][0][0].mean() * 0.01 + self.net.bias[0] * 5
-        return {"vision": [video]}
+        assert len(kwargs["seed"]) == batch_size
+        videos = []
+        for [video], [action] in zip(batch["video"], batch["action"], strict=True):
+            frame = video.float() / 127.5 - 1
+            frame = frame + action.mean() * 0.01 + self.net.bias[0] * 5
+            videos.append(frame)
+        return {"vision": videos}
 
     def decode(self, latent):
+        if hasattr(self, "decode_batch_sizes"):
+            self.decode_batch_sizes.append(latent.shape[0])
         return latent
 
 
@@ -265,7 +272,7 @@ class PackedOmni(TinyOmni):
         return velocities
 
     def generate_samples_from_batch(self, batch, **kwargs):
-        video = super().generate_samples_from_batch(batch, **kwargs)["vision"][0]
+        videos = super().generate_samples_from_batch(batch, **kwargs)["vision"]
 
         class BranchMemory:
             kv = None
@@ -276,19 +283,25 @@ class PackedOmni(TinyOmni):
             def write_for_layer(self, index, stored):
                 self.kv = (stored[2][0], stored[3][0])
 
-        memory = BranchMemory()
+        memory = BranchMemory() if len(videos) == 1 else None
         for _ in range(2):
-            (velocity,) = self._get_velocity(
-                text_tokens=[list(batch["prompt"][0].encode())],
+            (velocities,) = self._get_velocity(
+                text_tokens=[list(prompt.encode()) for prompt in batch["prompt"]],
                 gen_data_clean=SimpleNamespace(
-                    x0_tokens_vision=[video], is_image_batch=False
+                    x0_tokens_vision=videos,
+                    is_image_batch=False,
+                    batch_size=len(videos),
+                    num_vision_items_per_sample=None,
                 ),
                 sequence_plans=batch["sequence_plan"],
                 has_noisy_actions=False,
                 memory=memory,
             )
-            video = video + velocity.item()
-        return {"vision": [video]}
+            videos = [
+                video + velocity.item()
+                for video, velocity in zip(videos, velocities, strict=True)
+            ]
+        return {"vision": videos}
 
 
 @pytest.fixture
@@ -1604,6 +1617,7 @@ def test_joint_sft_packs_both_objectives_from_one_v3_dataset(tmp_path):
             assert batch["text_token_ids"][i][0].numel() > 0
     assert modes == {"forward_dynamics", "wam"}
 
+
 def test_merge_wovr_lora_matches_injected_linear_and_never_overwrites(tmp_path):
     pytest.importorskip("cosmos_framework")
     from cosmos_framework.utils.generator.lora import LoraInjectedLinear
@@ -1656,3 +1670,67 @@ def test_merge_wovr_lora_matches_injected_linear_and_never_overwrites(tmp_path):
     with pytest.raises(ValueError, match="No native Cosmos3 LoRA"):
         merge_checkpoint_file(dst, tmp_path / "dense_again.pt", lora_alpha=8.0)
 
+
+def test_generate_dynamics_batch_matches_serial_and_chunks_decode(native_sdk, image):
+    omni = PackedOmni()
+    omni.decode_batch_sizes = []
+    reference = copy.deepcopy(omni)
+    reference._can_reuse_inference_text_kv = None
+    policy = Cosmos3WoVRPolicy(
+        omni, num_action_chunks=4, decode_batch_size=2, for_simulation=True
+    )
+    baseline = Cosmos3WoVRPolicy(reference, num_action_chunks=4, for_simulation=True)
+
+    contexts = [
+        np.stack([np.clip(image.astype(int) + i * 7, 0, 255).astype(np.uint8)] * 5)
+        for i in range(3)
+    ]
+    prompts = ["pick up cube", "place cup", "pick up cube"]
+    actions = [torch.full((4, 10), float(i + 1)) for i in range(3)]
+    histories = [torch.full((4, 10), float(i) * 0.5) for i in range(3)]
+    seeds = [11, 22, 33]
+
+    batched = policy.generate_dynamics_batch(
+        contexts, prompts, actions, seeds, history_actions=histories
+    )
+    serial = np.stack(
+        [
+            baseline.generate_dynamics(ctx, prompt, act, seed, history_actions=hist)
+            for ctx, prompt, act, seed, hist in zip(
+                contexts, prompts, actions, seeds, histories, strict=True
+            )
+        ]
+    )
+    np.testing.assert_array_equal(batched, serial)
+    assert len(omni.batches) == 1
+    assert len(omni.batches[0]["video"]) == 3
+    assert omni.decode_batch_sizes == [2, 1]
+    # Multi-row prefix KV cache is populated once and reused on the second step and call.
+    assert omni.prefixes == 1
+    repeated = policy.generate_dynamics_batch(
+        contexts, prompts, actions, seeds, history_actions=histories
+    )
+    np.testing.assert_array_equal(repeated, serial)
+    assert omni.prefixes == 1
+
+    with pytest.raises(ValueError, match="at least one"):
+        policy.generate_dynamics_batch([], [], [], [])
+    with pytest.raises(ValueError, match="prompts, actions, and seeds"):
+        policy.generate_dynamics_batch(contexts, prompts[:2], actions, seeds)
+    with pytest.raises(ValueError, match="uniform Cosmos context shape"):
+        policy.generate_dynamics_batch(
+            [image, contexts[0]],
+            prompts[:2],
+            actions[:2],
+            seeds[:2],
+            history_actions=[None, histories[0]],
+        )
+    with pytest.raises(ValueError, match="decode_batch_size"):
+        policy.generate_dynamics_batch(
+            contexts,
+            prompts,
+            actions,
+            seeds,
+            history_actions=histories,
+            decode_batch_size=0,
+        )

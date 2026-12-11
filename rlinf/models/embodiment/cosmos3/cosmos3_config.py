@@ -87,7 +87,12 @@ def configure_native_rl_envs(cfg: DictConfig, policy: DictConfig) -> None:
             raise ValueError("Shared Cosmos weights require a full initial patch sync")
 
     model = OmegaConf.create(OmegaConf.to_container(policy, resolve=True))
-    for name in ("num_inference_steps", "shift"):
+    for name in (
+        "num_inference_steps",
+        "shift",
+        "rollout_batch_size",
+        "decode_batch_size",
+    ):
         if simulator.get(name) is not None:
             model[name] = simulator[name]
     if not shared:

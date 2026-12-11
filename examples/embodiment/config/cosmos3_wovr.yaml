@@ -121,6 +121,8 @@ cosmos:
     sft_weights_path: null
     num_inference_steps: null
     shift: null
+    rollout_batch_size: null  # Defaults to actor.model.rollout_batch_size.
+    decode_batch_size: null  # Defaults to decoding the full dynamics batch at once.
 
 env:
   group_name: EnvGroup

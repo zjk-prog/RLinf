@@ -223,6 +223,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         action_horizon: int | None = None,
         num_inference_steps: int = 30,
         rollout_batch_size: int = 1,
+        decode_batch_size: int | None = None,
         raw_action_dim: int = 10,
         fps: int = 20,
         action_fps: float = 20.0,
@@ -250,6 +251,12 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         ):
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        if decode_batch_size is not None and (
+            type(decode_batch_size) is not int or decode_batch_size <= 0
+        ):
+            raise ValueError(
+                f"decode_batch_size must be a positive integer or None, got {decode_batch_size!r}"
+            )
         if num_action_chunks > action_horizon:
             raise ValueError("num_action_chunks must not exceed action_horizon")
         for name, value in (
@@ -316,6 +323,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         self.num_action_chunks = num_action_chunks
         self.num_inference_steps = num_inference_steps
         self.rollout_batch_size = rollout_batch_size
+        self.decode_batch_size = decode_batch_size
         self.raw_action_dim = raw_action_dim
         self.fps = fps
         self.action_fps = action_fps
@@ -481,6 +489,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 "action_horizon",
                 "num_inference_steps",
                 "rollout_batch_size",
+                "decode_batch_size",
                 "raw_action_dim",
                 "fps",
                 "action_fps",
@@ -1280,20 +1289,69 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         }
 
     @torch.no_grad()
-    def generate_dynamics(
+    def generate_dynamics_batch(
         self,
-        image: np.ndarray,
-        prompt: str,
-        actions: torch.Tensor | np.ndarray,
-        seed: int,
+        images: Sequence[np.ndarray],
+        prompts: Sequence[str],
+        actions: Sequence[torch.Tensor | np.ndarray],
+        seeds: Sequence[int],
         *,
-        history_actions: torch.Tensor | None = None,
+        history_actions: Sequence[torch.Tensor | None] | None = None,
+        decode_batch_size: int | None = None,
     ) -> np.ndarray:
-        """Generate a uint8 clip, including the context prefix and future frames."""
-        self.eval()
-        batch = self._build_batch(
-            image, prompt, torch.as_tensor(actions), history_actions=history_actions
+        """Generate a batch of uint8 clips [B,T,H,W,3] with context and future frames."""
+        batch_size = len(images)
+        if batch_size == 0:
+            raise ValueError("Expected at least one Cosmos dynamics sample")
+        if (
+            len(prompts) != batch_size
+            or len(actions) != batch_size
+            or len(seeds) != batch_size
+        ):
+            raise ValueError(
+                f"Expected {batch_size} prompts, actions, and seeds, "
+                f"got {len(prompts)}, {len(actions)}, {len(seeds)}"
+            )
+        if history_actions is None:
+            histories: list[torch.Tensor | None] = [None] * batch_size
+        else:
+            if len(history_actions) != batch_size:
+                raise ValueError(
+                    f"Expected {batch_size} history_actions entries, got {len(history_actions)}"
+                )
+            histories = list(history_actions)
+        chunk_size = (
+            self.decode_batch_size if decode_batch_size is None else decode_batch_size
         )
+        if chunk_size is not None and (type(chunk_size) is not int or chunk_size <= 0):
+            raise ValueError(
+                f"decode_batch_size must be a positive integer or None, got {chunk_size!r}"
+            )
+
+        self.eval()
+        samples = []
+        expected_context: tuple[int, int, int] | None = None
+        for image, prompt, action, history in zip(
+            images, prompts, actions, histories, strict=True
+        ):
+            sample = self._build_batch(
+                image, prompt, torch.as_tensor(action), history_actions=history
+            )
+            context = np.asarray(image)
+            context_shape = (
+                (1, *context.shape[:2])
+                if context.ndim == 3
+                else (len(context), *context.shape[1:3])
+            )
+            if expected_context is None:
+                expected_context = context_shape
+            elif context_shape != expected_context:
+                raise ValueError(
+                    f"Expected uniform Cosmos context shape {expected_context}, got {context_shape}"
+                )
+            samples.append(sample)
+        batch = samples[0] if batch_size == 1 else cat_list_of_dict_tensor(samples)
+
         omni = self.omni
         if callable(getattr(omni, "_can_reuse_inference_text_kv", None)):
             velocity_fn = self._velocity_fn()
@@ -1305,28 +1363,63 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 batch,
                 net=self.omni.net,
                 guidance=self.guidance_scale,
-                seed=[seed],
+                seed=[int(seed) for seed in seeds],
                 num_steps=self.num_inference_steps,
                 shift=self.shift,
             )
         latents = generated.get("vision", [])
-        if len(latents) != 1:
-            raise ValueError("Expected one generated Cosmos video latent")
-        latent = latents[0]
-        if latent.ndim == 4:
-            latent = latent.unsqueeze(0)
-        with self._device_context():
-            video = self.omni.decode(latent).float()
-        context_length = 1 if history_actions is None else len(image)
-        expected = (1, 3, self.action_horizon + context_length, *image.shape[-3:-1])
-        if tuple(video.shape) != expected or not torch.isfinite(video).all():
+        if len(latents) != batch_size:
             raise ValueError(
-                f"Expected finite decoded video {expected}, got {video.shape}"
+                f"Expected {batch_size} generated Cosmos video latents, got {len(latents)}"
             )
-        return (
-            ((video[0].permute(1, 2, 3, 0).clamp(-1, 1) + 1) * 127.5)
-            .round()
-            .to(torch.uint8)
-            .cpu()
-            .numpy()
-        )
+        normalized = []
+        for latent in latents:
+            if latent.ndim == 4:
+                latent = latent.unsqueeze(0)
+            if latent.ndim != 5 or latent.shape[0] != 1:
+                raise ValueError(
+                    f"Expected 4D or singleton 5D Cosmos video latent, got {tuple(latent.shape)}"
+                )
+            normalized.append(latent)
+
+        context_length, height, width = expected_context
+        expected_frames = self.action_horizon + context_length
+        decode_chunk = batch_size if chunk_size is None else min(chunk_size, batch_size)
+        clips = []
+        with self._device_context():
+            for start in range(0, batch_size, decode_chunk):
+                chunk = normalized[start : start + decode_chunk]
+                chunk_latent = chunk[0] if len(chunk) == 1 else torch.cat(chunk, dim=0)
+                video = self.omni.decode(chunk_latent).float()
+                expected = (len(chunk), 3, expected_frames, height, width)
+                if tuple(video.shape) != expected or not torch.isfinite(video).all():
+                    raise ValueError(
+                        f"Expected finite decoded video {expected}, got {video.shape}"
+                    )
+                clips.append(
+                    ((video.permute(0, 2, 3, 4, 1).clamp(-1, 1) + 1) * 127.5)
+                    .round()
+                    .to(torch.uint8)
+                    .cpu()
+                    .numpy()
+                )
+        return clips[0] if len(clips) == 1 else np.concatenate(clips, axis=0)
+
+    @torch.no_grad()
+    def generate_dynamics(
+        self,
+        image: np.ndarray,
+        prompt: str,
+        actions: torch.Tensor | np.ndarray,
+        seed: int,
+        *,
+        history_actions: torch.Tensor | None = None,
+    ) -> np.ndarray:
+        """Generate a uint8 clip, including the context prefix and future frames."""
+        return self.generate_dynamics_batch(
+            [image],
+            [prompt],
+            [actions],
+            [seed],
+            history_actions=[history_actions],
+        )[0]

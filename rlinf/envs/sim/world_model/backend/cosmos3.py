@@ -280,39 +280,61 @@ class Cosmos3Backend:
             )
         # Another train/eval environment can offload this shared module independently.
         self.onload()
-        videos = []
+        if not ids:
+            return torch.empty(
+                (0, 3, self.chunk, *self.image_size), dtype=torch.float32
+            )
+        batch_size = self.model.rollout_batch_size
         context_length = self.condition_frame_length
-        for row, env_id in enumerate(ids):
+        contexts = []
+        prompts = []
+        seeds = []
+        histories = []
+        for env_id in ids:
             session = self._sessions[env_id]
-            seed = int(
-                np.random.SeedSequence(
-                    [
-                        session["seed"],
-                        env_id,
-                        session["step"],
-                    ]
-                ).generate_state(1)[0]
+            seeds.append(
+                int(
+                    np.random.SeedSequence(
+                        [
+                            session["seed"],
+                            env_id,
+                            session["step"],
+                        ]
+                    ).generate_state(1)[0]
+                )
             )
             context = session["context"]
-            frames = self.model.generate_dynamics(
-                context if context_length > 1 else context[0],
-                session["prompt"],
-                actions[row],
-                seed,
-                history_actions=session["history_actions"],
+            contexts.append(context if context_length > 1 else context[0])
+            prompts.append(session["prompt"])
+            histories.append(session["history_actions"])
+
+        videos = []
+        expected_frames = (
+            self.action_horizon + context_length,
+            *self.image_size,
+            3,
+        )
+        for start in range(0, len(ids), batch_size):
+            stop = min(start + batch_size, len(ids))
+            frames_batch = self.model.generate_dynamics_batch(
+                contexts[start:stop],
+                prompts[start:stop],
+                actions[start:stop],
+                seeds[start:stop],
+                history_actions=histories[start:stop],
             )
-            expected_frames = (
-                self.action_horizon + context_length,
-                *self.image_size,
-                3,
-            )
-            if frames.dtype != np.uint8 or frames.shape != expected_frames:
+            expected_batch = (stop - start, *expected_frames)
+            if frames_batch.dtype != np.uint8 or frames_batch.shape != expected_batch:
                 raise ValueError(
-                    f"Expected Cosmos RGB uint8 frames {expected_frames}, got {frames.shape}/{frames.dtype}"
+                    f"Expected Cosmos RGB uint8 frames {expected_batch}, "
+                    f"got {frames_batch.shape}/{frames_batch.dtype}"
                 )
             # The full predicted plan conditions dynamics. Reward and the next
             # policy observation use only the portion the environment executes.
-            videos.append(frames[context_length : context_length + self.chunk].copy())
+            for frames in frames_batch:
+                videos.append(
+                    frames[context_length : context_length + self.chunk].copy()
+                )
         for row, (env_id, video) in enumerate(zip(ids, videos, strict=True)):
             session = self._sessions[env_id]
             history_length = context_length - 1
