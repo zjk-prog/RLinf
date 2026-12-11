@@ -1603,3 +1603,56 @@ def test_joint_sft_packs_both_objectives_from_one_v3_dataset(tmp_path):
             )
             assert batch["text_token_ids"][i][0].numel() > 0
     assert modes == {"forward_dynamics", "wam"}
+
+def test_merge_wovr_lora_matches_injected_linear_and_never_overwrites(tmp_path):
+    pytest.importorskip("cosmos_framework")
+    from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+
+    from toolkits.cosmos3.merge_wovr_lora import merge_checkpoint_file
+
+    torch.manual_seed(0)
+    base = nn.Linear(8, 6, bias=True).bfloat16()
+    injected = LoraInjectedLinear(base, rank=4, alpha=8.0)
+    with torch.no_grad():
+        injected.lora_A.weight.normal_(std=0.1)
+        injected.lora_B.weight.normal_(std=0.1)
+
+    extra = torch.randn(6, dtype=torch.bfloat16)
+    src_dir = tmp_path / "global_step_60/actor/model_state_dict"
+    src_dir.mkdir(parents=True)
+    src = src_dir / "full_weights.pt"
+    raw = {f"omni.net.proj.{k}": v.clone() for k, v in injected.state_dict().items()}
+    raw["omni.net.norm.weight"] = extra.clone()
+    torch.save(raw, src)
+    src_bytes = src.read_bytes()
+
+    dst, summary = merge_checkpoint_file(src, lora_alpha=8.0)
+    assert dst == src_dir / "full_weights_lora_merged.pt"
+    assert src.read_bytes() == src_bytes
+    assert summary["merged_adapters"] == 1
+    assert summary["lora_rank"] == 4
+    assert summary["input_keys"] == 5
+    assert summary["output_keys"] == 3
+
+    merged = torch.load(dst, map_location="cpu", weights_only=True)
+    assert set(merged) == {
+        "omni.net.proj.weight",
+        "omni.net.proj.bias",
+        "omni.net.norm.weight",
+    }
+    torch.testing.assert_close(merged["omni.net.norm.weight"], extra)
+
+    dense = nn.Linear(8, 6, bias=True).bfloat16()
+    dense.load_state_dict(
+        {"weight": merged["omni.net.proj.weight"], "bias": merged["omni.net.proj.bias"]}
+    )
+    x = torch.randn(3, 8, dtype=torch.bfloat16)
+    torch.testing.assert_close(dense(x), injected(x), rtol=2e-2, atol=2e-2)
+
+    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+        merge_checkpoint_file(src, lora_alpha=8.0)
+    with pytest.raises(ValueError, match="must differ"):
+        merge_checkpoint_file(src, src, lora_alpha=8.0)
+    with pytest.raises(ValueError, match="No native Cosmos3 LoRA"):
+        merge_checkpoint_file(dst, tmp_path / "dense_again.pt", lora_alpha=8.0)
+
