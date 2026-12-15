@@ -939,3 +939,115 @@ def test_v3_writer_preserves_explicit_cosmos_actions(tmp_path):
     )
     torch.testing.assert_close(direct[0]["actions"], torch.from_numpy(raw_10d[:4]))
     assert not torch.allclose(direct[0]["actions"], fallback[0]["actions"])
+
+
+def test_wam_success_only_filters_pace_rollouts_while_keeping_expert_datasets(tmp_path):
+    """wam_success_only drops failed PACE episodes without affecting expert roots."""
+    pytest.importorskip("cosmos_framework")
+    pytest.importorskip("lerobot.datasets.video_utils")
+    from omegaconf import OmegaConf
+
+    from rlinf.config import validate_sft_cfg
+    from rlinf.data.datasets.cosmos3 import build_cosmos3_sft_dataloader
+    from rlinf.data.datasets.cosmos3.lerobot_v3_dataset import Cosmos3LeRobotV3Dataset
+    from rlinf.data.datasets.cosmos3.lerobot_v3_writer import (
+        Cosmos3LeRobotV3Writer,
+        action_stats_file,
+    )
+    from toolkits.cosmos3.pace_dataset import action_stats_digest
+
+    def write_v3(root: Path, tasks: list[str]) -> None:
+        writer = Cosmos3LeRobotV3Writer(root)
+        rgb = np.zeros((6, 16, 16, 3), dtype=np.uint8)
+        controls = np.zeros((5, 7), dtype=np.float32)
+        for task in tasks:
+            writer.add_episode(task, controls, rgb)
+        writer.finish()
+
+    expert = tmp_path / "expert"
+    rollout = tmp_path / "rollout"
+    write_v3(expert, ["expert task"])
+    write_v3(rollout, ["rollout pass", "rollout fail"])
+    manifest = {
+        "action_stats_sha256": action_stats_digest(action_stats_file(None)),
+        "episodes": [
+            {"episode_index": 0, "success": True},
+            {"episode_index": 1, "success": False},
+        ],
+    }
+    (rollout / "pace.json").write_text(json.dumps(manifest))
+
+    unfiltered = Cosmos3LeRobotV3Dataset(
+        [expert, rollout], mode="wam", horizon=4, image_size=16, success_only=False
+    )
+    filtered = Cosmos3LeRobotV3Dataset(
+        [expert, rollout], mode="wam", horizon=4, image_size=16, success_only=True
+    )
+    assert sorted(ep.task for ep, _ in unfiltered.episodes) == [
+        "expert task",
+        "rollout fail",
+        "rollout pass",
+    ]
+    assert sorted(ep.task for ep, _ in filtered.episodes) == [
+        "expert task",
+        "rollout pass",
+    ]
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "seed": 1140,
+                "micro_batch_size": 1,
+                "global_batch_size": 1,
+                "model": {
+                    "model_type": "cosmos3",
+                    "model_path": str(tmp_path),
+                    "action_horizon": 4,
+                    "fps": 20,
+                    "image_size": [16, 16],
+                },
+            },
+            "runner": {},
+            "data": {
+                "data_type": "pace",
+                "train_data_paths": str(rollout),
+                "split": "train",
+                "val_ratio": 0.0,
+                "pace": {
+                    "wam_data_paths": [str(expert), str(rollout)],
+                    "wam_success_only": True,
+                    "update_probability": 0.5,
+                    "history": 0,
+                    "stride": 1,
+                },
+            },
+        }
+    )
+    validate_sft_cfg(cfg)
+    loader, _ = build_cosmos3_sft_dataloader(cfg, cfg.data.train_data_paths)
+    assert sorted(ep.task for ep, _ in loader.loaders["pace"].dataset.episodes) == [
+        "rollout fail",
+        "rollout pass",
+    ]
+    assert sorted(ep.task for ep, _ in loader.loaders["wam"].dataset.episodes) == [
+        "expert task",
+        "rollout pass",
+    ]
+
+    bad_cfg = cfg.copy()
+    bad_cfg.data.pace.wam_success_only = "yes"
+    with pytest.raises(ValueError, match="wam_success_only must be a boolean"):
+        validate_sft_cfg(bad_cfg)
+
+    (rollout / "pace.json").write_text(
+        json.dumps(
+            {
+                "action_stats_sha256": manifest["action_stats_sha256"],
+                "episodes": [{"episode_index": 0, "success": True}],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="Missing success labels"):
+        Cosmos3LeRobotV3Dataset(
+            rollout, mode="wam", horizon=4, image_size=16, success_only=True
+        )

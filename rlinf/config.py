@@ -1467,6 +1467,9 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             p = pace.get("update_probability", 1.0)
             if type(p) not in (int, float) or not 0 <= p <= 1:
                 raise ValueError("data.pace.update_probability must be in [0, 1]")
+            wam_success_only = pace.get("wam_success_only", False)
+            if type(wam_success_only) is not bool:
+                raise ValueError("data.pace.wam_success_only must be a boolean")
             if p < 1 and not (
                 pace.get("wam_data_paths") or cfg.data.get("train_data_paths")
             ):

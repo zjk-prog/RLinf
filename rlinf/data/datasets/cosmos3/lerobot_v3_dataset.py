@@ -178,6 +178,34 @@ class LeRobotV3Episodes:
         )
 
 
+def _successful_episode_indices(root: Path, recorded: set[int]) -> set[int] | None:
+    """Return successful episode indices from ``pace.json``, or None for expert datasets."""
+    manifest = root / "pace.json"
+    if not manifest.is_file():
+        return None
+    payload = json.loads(manifest.read_text())
+    episodes = payload.get("episodes")
+    if not isinstance(episodes, list):
+        raise ValueError(f"Expected an 'episodes' list in {manifest}")
+    labels: dict[int, bool] = {}
+    for entry in episodes:
+        if (
+            not isinstance(entry, dict)
+            or "episode_index" not in entry
+            or type(entry.get("success")) is not bool
+        ):
+            raise ValueError(
+                f"Expected episode_index and boolean success in {manifest}, got {entry!r}"
+            )
+        labels[int(entry["episode_index"])] = entry["success"]
+    missing = sorted(recorded - set(labels))
+    if missing:
+        raise ValueError(
+            f"Missing success labels in {manifest} for episodes {missing[:5]}"
+        )
+    return {index for index, ok in labels.items() if ok}
+
+
 class Cosmos3LeRobotV3Dataset(Dataset):
     """Read aligned action and video windows, splitting by whole episode across roots.
 
@@ -202,6 +230,7 @@ class Cosmos3LeRobotV3Dataset(Dataset):
         seed: int = 0,
         prefer_cosmos_action: bool = True,
         action_stats_path: str | Path | None = None,
+        success_only: bool = False,
     ) -> None:
         if mode not in ("wam", "forward_dynamics") or camera_mode not in (
             "image",
@@ -262,7 +291,16 @@ class Cosmos3LeRobotV3Dataset(Dataset):
                 action_stats_path=action_stats_path,
                 fps=fps,
             )
-            records.extend((source, index) for index in source.records)
+            allowed = (
+                _successful_episode_indices(root, set(source.records))
+                if success_only
+                else None
+            )
+            records.extend(
+                (source, index)
+                for index in source.records
+                if allowed is None or index in allowed
+            )
         n_val = (
             min(len(records) - 1, max(1, round(len(records) * val_ratio)))
             if val_ratio and records

@@ -90,7 +90,15 @@ def build_cosmos3_sft_dataloader(
         if p == 1:
             return _build_pace_dataloader(cfg, data_paths, world_size, rank)
         wam_paths = cfg.data.pace.get("wam_data_paths") or data_paths
-        wam, meta = _build_pace_dataloader(cfg, wam_paths, world_size, rank, mode="wam")
+        wam_success_only = bool(cfg.data.pace.get("wam_success_only", False))
+        wam, meta = _build_pace_dataloader(
+            cfg,
+            wam_paths,
+            world_size,
+            rank,
+            mode="wam",
+            success_only=wam_success_only,
+        )
         loaders = {"wam": wam}
         if p > 0:
             loaders["pace"], meta = _build_pace_dataloader(
@@ -248,7 +256,13 @@ def _build_window_loader(cfg, dataset, world_size: int, rank: int):
 
 
 def _build_pace_dataloader(
-    cfg, data_paths, world_size: int, rank: int, *, mode: str = "forward_dynamics"
+    cfg,
+    data_paths,
+    world_size: int,
+    rank: int,
+    *,
+    mode: str = "forward_dynamics",
+    success_only: bool = False,
 ):
     from rlinf.data.datasets.cosmos3.lerobot_v3_dataset import Cosmos3LeRobotV3Dataset
     from rlinf.data.datasets.cosmos3.lerobot_v3_writer import action_stats_file
@@ -297,6 +311,7 @@ def _build_pace_dataloader(
                 val_ratio=cfg.data.get("val_ratio", 0),
                 seed=cfg.data.get("seed", 0),
                 action_stats_path=pace.get("action_stats_path"),
+                success_only=success_only,
             )
         )
     if legacy:
