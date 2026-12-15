@@ -172,16 +172,23 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             all_states = torch.load(
                 os.path.join(load_path, "data.pt"), weights_only=False
             )
-            state = all_states[self._rank]
-            self.data_loader.load_state_dict(state)
-            self.data_iter = iter(self.data_loader)
-            if isinstance(self.data_loader, StatefulDataLoader):
-                self._data_epoch = getattr(self.data_loader.sampler, "epoch", 0)
+            if len(all_states) == self._world_size:
+                state = all_states[self._rank]
+                self.data_loader.load_state_dict(state)
+                self.data_iter = iter(self.data_loader)
+                if isinstance(self.data_loader, StatefulDataLoader):
+                    self._data_epoch = getattr(self.data_loader.sampler, "epoch", 0)
+            else:
+                self.log_warning(
+                    f"Skipping dataloader state restore: checkpoint has {len(all_states)} "
+                    f"rank(s), current world_size is {self._world_size}."
+                )
 
             rng_path = os.path.join(load_path, "rng.pt")
             if os.path.exists(rng_path):
                 all_rng_states = torch.load(rng_path, weights_only=False)
-                set_rng_state(all_rng_states[self._rank])
+                if self._rank < len(all_rng_states):
+                    set_rng_state(all_rng_states[self._rank])
 
             torch.distributed.barrier()
 
